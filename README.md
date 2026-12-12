@@ -55,10 +55,6 @@ target\release\dokohon.exe
 - 画面の拡大率が 100% 以外の環境では、見た目（オーバーレイの文字など）は 100% 相当の寸法で描画され、少しぼやけます。キャプチャ自体は画面の実解像度で行われます。
 - マルチモニターでモニターごとに拡大率が異なる環境は未確認です。
 
-## 注意（初回）
-
-Sonoba が起動している間は、Ctrl+PrintScreen を Sonoba が使っているため dokohon のホットキーが登録できません（ログに hotkey ... could not be registered と出ます）。Sonoba を終了するか、%APPDATA%\dokohon\config.toml の hotkey を空いている組み合わせ（例: Ctrl+Alt+T）に変えて再起動してください。
-
 ## ライセンス
 
 MIT License（`LICENSE` ファイル参照）
