@@ -1,0 +1,6 @@
+# dokohon 設定。実際のファイルは %APPDATA%\dokohon\config.toml
+# api_key は Google AI Studio で dokohon 専用に発行したキーを貼る（チャット等に貼らないこと）
+api_key = ""
+model = "gemini-3.5-flash-lite"
+hotkey = "Ctrl+PrintScreen"
+mock_translate = false

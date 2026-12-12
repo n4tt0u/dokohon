@@ -1,0 +1,1871 @@
+//! Pure appearance logic for the per-block overlays: paragraph grouping,
+//! background/text-color sampling from the captured pixels, and the fit
+//! rule that decides how a block window may grow. No windows crate, no
+//! I/O — everything here is unit-testable on synthetic data.
+//!
+//! All coordinates are capture-image coordinates (physical pixels of the
+//! captured rectangle). Pixel buffers are top-down BGRA, 4 bytes/pixel.
+
+use crate::ocr::OcrLine;
+
+/// A paragraph block: a run of OCR lines that visually belong together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// Member line texts, whitespace-collapsed, joined with single spaces.
+    pub text: String,
+    /// Median height of the member lines.
+    pub line_height: i32,
+}
+
+/// Group OCR lines into paragraph blocks using geometry only.
+///
+/// Lines are sorted by y (then x). A new block starts before a line when,
+/// compared with the previous line, any of these holds:
+/// 1. the vertical gap exceeds 1.0x the previous line's height,
+/// 2. the line-start x jumps by more than 1.0x the previous height,
+/// 3. the line height changes by more than 40%.
+/// All comparisons are strict: exactly at the threshold does not split.
+pub fn group_lines(lines: &[OcrLine]) -> Vec<Block> {
+    let mut sorted: Vec<&OcrLine> = lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0)
+        .collect();
+    sorted.sort_by(|a, b| a.y.cmp(&b.y).then(a.x.cmp(&b.x)));
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Vec<&OcrLine> = Vec::new();
+    let mut prev: Option<&OcrLine> = None;
+    for line in sorted {
+        if let Some(p) = prev {
+            let gap = line.y - (p.y + p.h);
+            let split =
+                gap > p.h || (line.x - p.x).abs() > p.h || (line.h - p.h).abs() * 5 > p.h * 2;
+            if split {
+                blocks.push(make_block(&current));
+                current = Vec::new();
+            }
+        }
+        current.push(line);
+        prev = Some(line);
+    }
+    if !current.is_empty() {
+        blocks.push(make_block(&current));
+    }
+    blocks
+}
+
+fn make_block(lines: &[&OcrLine]) -> Block {
+    let left = lines.iter().map(|l| l.x).min().unwrap_or(0);
+    let top = lines.iter().map(|l| l.y).min().unwrap_or(0);
+    let right = lines.iter().map(|l| l.x + l.w).max().unwrap_or(0);
+    let bottom = lines.iter().map(|l| l.y + l.h).max().unwrap_or(0);
+    let text = lines
+        .iter()
+        .map(|l| l.text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut heights: Vec<i32> = lines.iter().map(|l| l.h).collect();
+    heights.sort_unstable();
+    let n = heights.len();
+    let line_height = if n % 2 == 1 {
+        heights[n / 2]
+    } else {
+        // True median for an even count: the two middle values averaged.
+        (heights[n / 2 - 1] + heights[n / 2]) / 2
+    };
+    Block {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+        text,
+        line_height,
+    }
+}
+
+/// How a block's background is repainted under the translation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgFill {
+    /// One flat RGB color (the overwhelmingly common case: web pages,
+    /// documents, app UI).
+    Flat([u8; 3]),
+    /// Reconstructed interior pixels (BGRA, block.w * block.h * 4) for
+    /// non-flat backgrounds such as gradients, built by bilinear
+    /// interpolation from the pixels just outside the block.
+    Gradient(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Appearance {
+    pub bg: BgFill,
+    /// RGB text color.
+    pub text_color: [u8; 3],
+}
+
+/// Width of the sampling ring around a block, in capture pixels.
+const BAND_PX: i32 = 4;
+/// Lines sampled outside each edge for the gradient reconstruction.
+/// The reconstruction takes the per-channel median over this many
+/// rows/columns just outside the edge instead of trusting a single
+/// line: OCR word rects can sit a pixel or two inside the actual
+/// glyphs, so the first line outside a block often carries glyph
+/// fringes (descender tips, anti-aliasing) that a single-line sample
+/// would smear across the whole fill.
+const EDGE_SAMPLE_LINES: i32 = 5;
+/// A background counts as flat when the mode color bucket covers at
+/// least this share of the sampling band.
+const FLAT_SHARE: f64 = 0.85;
+/// Squared RGB distance at which a pixel counts as "ink" rather than
+/// background (distance 30).
+const INK_DISTANCE_SQ: i32 = 30 * 30;
+/// Minimum WCAG contrast ratio for adopting a sampled text color.
+const MIN_CONTRAST: f64 = 3.0;
+/// Background luminance at which black and white text give equal
+/// contrast; the fallback picks the readable side of it.
+const LUMINANCE_BRANCH: f64 = 0.179;
+/// Squared RGB distance at which two lines' dominant ink colors count
+/// as materially different for `split_blocks_by_line_color`. 75 per
+/// channel-ish: a blue link line against white body text is ~185,
+/// while a merely dimmer shade of the same text (secondary gray) is
+/// ~58 and must NOT split — a shade still renders faithfully enough
+/// from the block's single voted color, a different hue does not.
+const LINE_COLOR_SPLIT_DIST_SQ: i32 = 75 * 75;
+
+fn px_rgb(pixels: &[u8], img_w: i32, x: i32, y: i32) -> [u8; 3] {
+    let idx = ((y * img_w + x) * 4) as usize;
+    [pixels[idx + 2], pixels[idx + 1], pixels[idx]]
+}
+
+/// Average RGB of the most common quantized color bucket in `samples`,
+/// with the bucket's pixel count. None for empty input.
+fn mode_color(samples: &[[u8; 3]]) -> Option<([u8; 3], usize)> {
+    use std::collections::HashMap;
+    // bucket key -> (sum r, sum g, sum b, count)
+    let mut buckets: HashMap<u32, (u64, u64, u64, usize)> = HashMap::new();
+    for s in samples {
+        let key = ((s[0] as u32 >> 3) << 10) | ((s[1] as u32 >> 3) << 5) | (s[2] as u32 >> 3);
+        let entry = buckets.entry(key).or_default();
+        entry.0 += s[0] as u64;
+        entry.1 += s[1] as u64;
+        entry.2 += s[2] as u64;
+        entry.3 += 1;
+    }
+    let (_, (sr, sg, sb, n)) = buckets.into_iter().max_by_key(|(_, v)| v.3)?;
+    let avg = |sum: u64| ((sum + (n as u64) / 2) / n as u64) as u8;
+    Some(([avg(sr), avg(sg), avg(sb)], n))
+}
+
+/// Decide a block's background fill and text color from the captured
+/// pixels. Never panics: malformed input yields a white-on-black-safe
+/// default of black text on flat white.
+pub fn analyze_block(pixels: &[u8], img_w: i32, img_h: i32, block: &Block) -> Appearance {
+    analyze(pixels, img_w, img_h, block, block)
+}
+
+/// Like `analyze_block`, but the background fill is computed for
+/// `cover` — the block's rectangle grown by `cover_rect` so the
+/// repaint also hides glyph parts that stick out of the OCR rectangle
+/// (ascenders and diacritics above the first line). The text color is
+/// still sampled from the ink inside the ORIGINAL `block`: whatever
+/// lies in the cover's extra ring must not pollute the ink vote.
+pub fn analyze_cover(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    block: &Block,
+    cover: &Block,
+) -> Appearance {
+    analyze(pixels, img_w, img_h, block, cover)
+}
+
+fn analyze(pixels: &[u8], img_w: i32, img_h: i32, block: &Block, cover: &Block) -> Appearance {
+    let fallback_default = Appearance {
+        bg: BgFill::Flat([255, 255, 255]),
+        text_color: [0, 0, 0],
+    };
+    if img_w <= 0
+        || img_h <= 0
+        || pixels.len() != (img_w as usize) * (img_h as usize) * 4
+        || block.w <= 0
+        || block.h <= 0
+        || cover.w <= 0
+        || cover.h <= 0
+    {
+        return fallback_default;
+    }
+    // The intersections with the image (sampling must stay inside).
+    // OCR rectangles come from this same image, so in practice both
+    // are fully inside. i64 math: x + w must not overflow for
+    // adversarial inputs. The background is sampled around the COVER;
+    // the ink is sampled inside the BLOCK.
+    let x0 = cover.x.max(0);
+    let y0 = cover.y.max(0);
+    let x1 = (cover.x as i64 + cover.w as i64).min(img_w as i64) as i32;
+    let y1 = (cover.y as i64 + cover.h as i64).min(img_h as i64) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return fallback_default;
+    }
+    let bx0 = block.x.max(0);
+    let by0 = block.y.max(0);
+    let bx1 = (block.x as i64 + block.w as i64).min(img_w as i64) as i32;
+    let by1 = (block.y as i64 + block.h as i64).min(img_h as i64) as i32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return fallback_default;
+    }
+    // A gradient fill is allocated at the cover's full size; refuse
+    // absurd covers rather than allocating absurd buffers.
+    if (cover.w as i64) * (cover.h as i64) > 4 * (img_w as i64) * (img_h as i64) {
+        return fallback_default;
+    }
+
+    // --- background: sample the band just OUTSIDE the cover (the
+    // inside is full of glyph pixels and would poison the vote) ---
+    let (ox0, oy0) = ((x0 - BAND_PX).max(0), (y0 - BAND_PX).max(0));
+    let (ox1, oy1) = ((x1 + BAND_PX).min(img_w), (y1 + BAND_PX).min(img_h));
+    let mut band: Vec<[u8; 3]> = Vec::new();
+    for y in oy0..oy1 {
+        for x in ox0..ox1 {
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                continue;
+            }
+            band.push(px_rgb(pixels, img_w, x, y));
+        }
+    }
+    if band.is_empty() {
+        // The cover covers (nearly) the whole image: fall back to the
+        // 1-px ring just inside the cover's border.
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1 {
+                    band.push(px_rgb(pixels, img_w, x, y));
+                }
+            }
+        }
+    }
+
+    let (bg, bg_rep) = match mode_color(&band) {
+        Some((mode_avg, mode_count)) if (mode_count as f64) / (band.len() as f64) >= FLAT_SHARE => {
+            (BgFill::Flat(mode_avg), mode_avg)
+        }
+        _ => {
+            // Non-flat: reconstruct the interior by bilinear
+            // interpolation from the samples just outside each edge.
+            // The fill always covers the FULL cover rect (its
+            // documented size is cover.w * cover.h * 4); sampling
+            // coordinates are clamped into the image, so a cover
+            // hanging off an edge still gets a full-size fill.
+            let mut fill = vec![0u8; (cover.w * cover.h * 4) as usize];
+            let sample = |x: i32, y: i32| {
+                px_rgb(pixels, img_w, x.clamp(0, img_w - 1), y.clamp(0, img_h - 1))
+            };
+            // Per-channel median over the EDGE_SAMPLE_LINES lines just
+            // outside one edge, at one position along that edge.
+            let median_line = |values: [[u8; 3]; EDGE_SAMPLE_LINES as usize]| -> [u8; 3] {
+                let mut out = [0u8; 3];
+                for (c, slot) in out.iter_mut().enumerate() {
+                    let mut channel: Vec<u8> = values.iter().map(|v| v[c]).collect();
+                    channel.sort_unstable();
+                    *slot = channel[channel.len() / 2];
+                }
+                out
+            };
+            let tops: Vec<[u8; 3]> = (0..cover.w)
+                .map(|px| {
+                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        *slot = sample(cover.x + px, cover.y - EDGE_SAMPLE_LINES + i as i32);
+                    }
+                    median_line(v)
+                })
+                .collect();
+            let bottoms: Vec<[u8; 3]> = (0..cover.w)
+                .map(|px| {
+                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        *slot = sample(cover.x + px, cover.y + cover.h + i as i32);
+                    }
+                    median_line(v)
+                })
+                .collect();
+            let lefts: Vec<[u8; 3]> = (0..cover.h)
+                .map(|py| {
+                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        *slot = sample(cover.x - EDGE_SAMPLE_LINES + i as i32, cover.y + py);
+                    }
+                    median_line(v)
+                })
+                .collect();
+            let rights: Vec<[u8; 3]> = (0..cover.h)
+                .map(|py| {
+                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        *slot = sample(cover.x + cover.w + i as i32, cover.y + py);
+                    }
+                    median_line(v)
+                })
+                .collect();
+            for py in 0..cover.h {
+                for px in 0..cover.w {
+                    let top = tops[px as usize];
+                    let bottom = bottoms[px as usize];
+                    let left = lefts[py as usize];
+                    let right = rights[py as usize];
+                    // The edge samples are medians over the 5 lines
+                    // outside each edge, so for a locally smooth
+                    // signal each anchor effectively sits 3 px beyond
+                    // the near edge and 2 px beyond the far edge
+                    // (the bottom/right sample lines cover
+                    // cover.h .. cover.h+4, centered at cover.h + 2).
+                    // Interpolating with weights measured from those
+                    // anchor positions — instead of pretending the
+                    // anchors lie exactly on the cover border — makes
+                    // the fill pass through the true border values on
+                    // linear gradients instead of sitting ~1.5
+                    // slope-steps inside them, which is what made
+                    // block borders visible as seams.
+                    let tx = (px as f64 + 3.0) / (cover.w as f64 + 5.0);
+                    let ty = (py as f64 + 3.0) / (cover.h as f64 + 5.0);
+                    let base = ((py * cover.w + px) * 4) as usize;
+                    for (c, slot) in [(0usize, 2usize), (1, 1), (2, 0)] {
+                        let vertical = top[c] as f64 * (1.0 - ty) + bottom[c] as f64 * ty;
+                        let horizontal = left[c] as f64 * (1.0 - tx) + right[c] as f64 * tx;
+                        fill[base + slot] = ((vertical + horizontal) / 2.0).round() as u8;
+                    }
+                    fill[base + 3] = 255;
+                }
+            }
+            let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+            for chunk in fill.chunks_exact(4) {
+                sb += chunk[0] as u64;
+                sg += chunk[1] as u64;
+                sr += chunk[2] as u64;
+            }
+            let n = (cover.w * cover.h) as u64;
+            let avg = [
+                ((sr + n / 2) / n) as u8,
+                ((sg + n / 2) / n) as u8,
+                ((sb + n / 2) / n) as u8,
+            ];
+            (BgFill::Gradient(fill), avg)
+        }
+    };
+
+    // --- text color: sample the ink inside the ORIGINAL block (not
+    // the cover: the cover's ring is background by construction, and
+    // anything in it — the previous block's descenders, a rule line —
+    // must not enter the ink vote) ---
+    let bg_at = |x: i32, y: i32| -> [u8; 3] { bg_color_at(&bg, cover, bg_rep, x, y) };
+    let mut candidates: Vec<[u8; 3]> = Vec::new();
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let c = px_rgb(pixels, img_w, x, y);
+            let b = bg_at(x, y);
+            let dr = c[0] as i32 - b[0] as i32;
+            let dg = c[1] as i32 - b[1] as i32;
+            let db = c[2] as i32 - b[2] as i32;
+            if dr * dr + dg * dg + db * db >= INK_DISTANCE_SQ {
+                candidates.push(c);
+            }
+        }
+    }
+    let readable_fallback = if relative_luminance(bg_rep) > LUMINANCE_BRANCH {
+        [0, 0, 0]
+    } else {
+        [255, 255, 255]
+    };
+    let text_color = match mode_color(&candidates) {
+        Some((candidate, _)) if contrast_ratio(candidate, bg_rep) >= MIN_CONTRAST => candidate,
+        _ => readable_fallback,
+    };
+
+    Appearance { bg, text_color }
+}
+
+/// The background color at one capture pixel under a fill computed
+/// for `origin` (the block or cover the fill was built for). Points
+/// outside a gradient fill compare against `rep`, the fill's average,
+/// instead of indexing out of range.
+fn bg_color_at(bg: &BgFill, origin: &Block, rep: [u8; 3], x: i32, y: i32) -> [u8; 3] {
+    match bg {
+        BgFill::Flat(color) => *color,
+        BgFill::Gradient(fill) => {
+            let (lx, ly) = (x - origin.x, y - origin.y);
+            if lx < 0 || ly < 0 || lx >= origin.w || ly >= origin.h {
+                return rep;
+            }
+            let idx = ((ly * origin.w + lx) * 4) as usize;
+            [fill[idx + 2], fill[idx + 1], fill[idx]]
+        }
+    }
+}
+
+/// One representative color for a fill: the color itself for a flat
+/// fill, the average for a gradient.
+fn bg_average(bg: &BgFill) -> [u8; 3] {
+    match bg {
+        BgFill::Flat(color) => *color,
+        BgFill::Gradient(fill) => {
+            let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+            for chunk in fill.chunks_exact(4) {
+                sb += chunk[0] as u64;
+                sg += chunk[1] as u64;
+                sr += chunk[2] as u64;
+            }
+            let n = (fill.len() / 4) as u64;
+            if n == 0 {
+                return [0, 0, 0];
+            }
+            [
+                ((sr + n / 2) / n) as u8,
+                ((sg + n / 2) / n) as u8,
+                ((sb + n / 2) / n) as u8,
+            ]
+        }
+    }
+}
+
+fn color_dist_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    dr * dr + dg * dg + db * db
+}
+
+/// The dominant ink color inside one line rectangle, judged against
+/// the parent block's background fill (the same ink rule as
+/// `analyze`: pixels at least INK_DISTANCE_SQ away from the local
+/// background, mode bucket wins). None when the line holds no ink.
+fn dominant_ink_color(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    line: &OcrLine,
+    bg: &BgFill,
+    bg_origin: &Block,
+    bg_rep: [u8; 3],
+) -> Option<[u8; 3]> {
+    let x0 = line.x.max(0);
+    let y0 = line.y.max(0);
+    let x1 = (line.x as i64 + line.w as i64).min(img_w as i64) as i32;
+    let y1 = (line.y as i64 + line.h as i64).min(img_h as i64) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    // Weighted vote: each ink pixel votes with its squared distance
+    // from the local background. A plain count lets background texture
+    // outvote sparse glyphs — on a hairline-striped page, stripe pixels
+    // and gradient-interpolation leftovers are "ink" by the distance
+    // rule but sit barely past the threshold, while glyph cores sit
+    // ~50x further out. Weighting by distance restores the glyphs'
+    // majority without changing solid-color cases (one bucket, uniform
+    // weights). The winning color must also stand clear of the
+    // background representative; a winner hugging the background is
+    // texture noise, not ink, and yields None (no split).
+    use std::collections::HashMap;
+    let mut buckets: HashMap<(u8, u8, u8), ([u64; 3], u64, u64)> = HashMap::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = px_rgb(pixels, img_w, x, y);
+            let b = bg_color_at(bg, bg_origin, bg_rep, x, y);
+            let d = color_dist_sq(c, b);
+            if d >= INK_DISTANCE_SQ {
+                let key = (c[0] >> 3, c[1] >> 3, c[2] >> 3);
+                let e = buckets.entry(key).or_insert(([0; 3], 0, 0));
+                e.0[0] += c[0] as u64;
+                e.0[1] += c[1] as u64;
+                e.0[2] += c[2] as u64;
+                e.1 += 1;
+                e.2 += d as u64;
+            }
+        }
+    }
+    let best = buckets.values().max_by_key(|e| e.2)?;
+    let n = best.1;
+    let color = [
+        (best.0[0] / n) as u8,
+        (best.0[1] / n) as u8,
+        (best.0[2] / n) as u8,
+    ];
+    if color_dist_sq(color, bg_rep) < INK_DISTANCE_SQ {
+        return None;
+    }
+    Some(color)
+}
+
+/// Split geometric blocks wherever consecutive member lines change
+/// ink color materially (a blue heading merged into a white paragraph
+/// by the geometry rules, a link-colored line inside body text, ...).
+///
+/// `group_lines` is geometry-only, so such lines share one block and
+/// one voted text color — the majority ink wins and the colored line
+/// renders in the majority's color (measured on a real Steam page: a
+/// blue heading over a white body voted 75,932 white px against
+/// 10,235 blue px and rendered white). Splitting at the color change
+/// gives each run its own vote, so each keeps its sampled color.
+/// Lines whose dominant colors are merely shades of one another stay
+/// merged. Blocks with fewer than two member lines, and malformed
+/// pixel input, pass through unchanged.
+pub fn split_blocks_by_line_color(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    lines: &[OcrLine],
+    blocks: Vec<Block>,
+) -> Vec<Block> {
+    if img_w <= 0 || img_h <= 0 || pixels.len() != (img_w as usize) * (img_h as usize) * 4 {
+        return blocks;
+    }
+    // Membership is derived from the same ordering group_lines used:
+    // a block is the union of its member lines, so each member's rect
+    // is contained in the block rect. First containing block wins; a
+    // line is claimed at most once.
+    let mut sorted: Vec<&OcrLine> = lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0)
+        .collect();
+    sorted.sort_by(|a, b| a.y.cmp(&b.y).then(a.x.cmp(&b.x)));
+    let mut claimed = vec![false; sorted.len()];
+
+    let mut out: Vec<Block> = Vec::new();
+    for block in &blocks {
+        let mut members: Vec<&OcrLine> = Vec::new();
+        for (i, line) in sorted.iter().enumerate() {
+            if claimed[i] {
+                continue;
+            }
+            if line.x >= block.x
+                && line.y >= block.y
+                && line.x + line.w <= block.x + block.w
+                && line.y + line.h <= block.y + block.h
+            {
+                claimed[i] = true;
+                members.push(line);
+            }
+        }
+        if members.len() < 2 {
+            out.push(block.clone());
+            continue;
+        }
+        let base = analyze_block(pixels, img_w, img_h, block);
+        let bg_rep = bg_average(&base.bg);
+        let colors: Vec<Option<[u8; 3]>> = members
+            .iter()
+            .map(|l| dominant_ink_color(pixels, img_w, img_h, l, &base.bg, block, bg_rep))
+            .collect();
+        // Consecutive runs anchored on each run's first measured
+        // color (anchoring prevents slow drift from chaining lines
+        // into a run whose ends disagree). A line with no measurable
+        // ink joins the current run and never starts a split.
+        let mut runs: Vec<Vec<&OcrLine>> = vec![Vec::new()];
+        let mut anchor: Option<[u8; 3]> = None;
+        for (line, color) in members.iter().zip(colors.iter()) {
+            if let Some(c) = color {
+                match anchor {
+                    None => anchor = Some(*c),
+                    Some(a) if color_dist_sq(a, *c) > LINE_COLOR_SPLIT_DIST_SQ => {
+                        runs.push(Vec::new());
+                        anchor = Some(*c);
+                    }
+                    _ => {}
+                }
+            }
+            runs.last_mut().unwrap().push(line);
+        }
+        if runs.len() == 1 {
+            out.push(block.clone());
+        } else {
+            for run in &runs {
+                out.push(make_block(run));
+            }
+        }
+    }
+    out
+}
+
+/// WCAG relative luminance of an sRGB color.
+pub fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    fn linear(channel: u8) -> f64 {
+        let c = channel as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+}
+
+/// WCAG contrast ratio between two colors (1.0 ..= 21.0).
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (light, dark) = if la >= lb { (la, lb) } else { (lb, la) };
+    (light + 0.05) / (dark + 0.05)
+}
+
+/// The LAST stage of the fit rule (all values in capture px), kept as
+/// the safety net below `scale_fitting_height` and the sideways
+/// expansion: prefer the largest font scale whose fully-displayed text
+/// does not run into the next block below; if even the floor scale
+/// collides, keep the floor and let it overlap — the full text always
+/// wins over exact layout.
+///
+/// `measured` holds (scale_percent, needed_height_px) pairs ordered
+/// from 100 down to the floor. The window height is max(block_h,
+/// needed). Returns (scale_percent, window_height_px).
+pub fn choose_fit(
+    measured: &[(i32, i32)],
+    block_top: i32,
+    block_h: i32,
+    next_top: Option<i32>,
+) -> (i32, i32) {
+    if measured.is_empty() {
+        return (100, block_h);
+    }
+    let height_of = |needed: i32| needed.max(block_h);
+    if let Some(next) = next_top {
+        // The window may always be as tall as the original block: only
+        // GROWTH beyond the original bottom is subject to the collision
+        // limit. (Shrinking the font cannot fix a pre-existing overlap,
+        // and must not trigger when nothing grows.)
+        let allowed = block_h.max(next - block_top);
+        for &(scale, needed) in measured {
+            let height = height_of(needed);
+            if height <= allowed {
+                return (scale, height);
+            }
+        }
+        let &(scale, needed) = measured.last().unwrap();
+        return (scale, height_of(needed));
+    }
+    let &(scale, needed) = measured.first().unwrap();
+    (scale, height_of(needed))
+}
+
+/// The fit rule's first stage: the largest font scale whose text,
+/// wrapped at the block's ORIGINAL width, needs no more than the
+/// block's own height — no downward growth at all. `measured` holds
+/// (scale_percent, needed_height_px) pairs ordered largest scale
+/// first. None when even the floor scale overflows the block height;
+/// the caller then tries sideways expansion before growing downward.
+pub fn scale_fitting_height(measured: &[(i32, i32)], block_h: i32) -> Option<i32> {
+    measured
+        .iter()
+        .find(|&&(_, needed)| needed <= block_h)
+        .map(|&(scale, _)| scale)
+}
+
+/// Which side a block window may grow sideways toward, and by how
+/// much: the side with more room wins (ties go right, the reading
+/// direction). The rooms are the distances from the block's edges to
+/// the effective bounds (captured image ∩ virtual screen), already
+/// computed by the caller. None when neither side has any room.
+pub fn expansion_side(room_left: i32, room_right: i32) -> Option<(bool, i32)> {
+    let room_left = room_left.max(0);
+    let room_right = room_right.max(0);
+    if room_left == 0 && room_right == 0 {
+        None
+    } else if room_left > room_right {
+        Some((true, room_left))
+    } else {
+        Some((false, room_right))
+    }
+}
+
+/// Widths to try for sideways expansion, narrowest first: the block
+/// width grown toward `block_w + max_extra` in even steps, always
+/// ending exactly at the cap. Empty when there is no room to grow.
+pub fn candidate_widths(block_w: i32, max_extra: i32) -> Vec<i32> {
+    const STEPS: i32 = 8;
+    if block_w <= 0 || max_extra <= 0 {
+        return Vec::new();
+    }
+    let mut widths = Vec::new();
+    for step in 1..=STEPS {
+        let extra = ((max_extra as i64 * step as i64) / STEPS as i64) as i32;
+        let width = block_w + extra.max(1);
+        if widths.last() != Some(&width) {
+            widths.push(width);
+        }
+    }
+    widths
+}
+
+/// The sideways stage's pick: the narrowest candidate width whose
+/// text, wrapped at that width (measured at the floor scale), fits
+/// the block's own height. `measured` holds (width_px,
+/// needed_height_px) pairs ordered narrowest first. None when even
+/// the widest candidate overflows — downward growth is then the only
+/// remaining option.
+pub fn choose_wide_width(measured: &[(i32, i32)], block_h: i32) -> Option<i32> {
+    measured
+        .iter()
+        .find(|&&(_, needed)| needed <= block_h)
+        .map(|&(width, _)| width)
+}
+
+/// Smallest font size (capture px = physical px) a block window will
+/// use.
+pub const MIN_FONT_PX: i32 = 10;
+
+/// Font size in capture px estimated from a block's line height:
+/// word rectangles hug the glyphs, so the line height is the best
+/// available estimate of the original font size. The whole pipeline
+/// runs in physical pixels (the process is per-monitor DPI aware), so
+/// no scale conversion happens here anymore.
+pub fn font_px_for(line_height_capture: i32) -> i32 {
+    line_height_capture.max(MIN_FONT_PX)
+}
+
+/// How far the background cover grows above a block, as a fraction of
+/// the line height: ascenders and diacritics overshoot the OCR
+/// word-rectangle union upward by up to roughly a quarter of the line
+/// height, and any overshoot left uncovered stays visible as the
+/// original English peeking out above the translation.
+pub const COVER_PAD_TOP_DIVISOR: i32 = 4;
+/// The cover's growth below a block: word rectangles already include
+/// descenders, so this is only insurance against the same overshoot.
+pub const COVER_PAD_BOTTOM_DIVISOR: i32 = 10;
+/// Absolute clamps for the cover pads, in capture px.
+pub const COVER_PAD_TOP_MIN: i32 = 2;
+pub const COVER_PAD_TOP_MAX: i32 = 12;
+pub const COVER_PAD_BOTTOM_MIN: i32 = 1;
+pub const COVER_PAD_BOTTOM_MAX: i32 = 6;
+
+/// The rectangle the background repaint must cover for `block`: the
+/// block's own rectangle grown upward and downward so glyph parts
+/// outside the OCR rectangles (ascenders, diacritics, anti-aliasing
+/// fringes) are hidden too. Only the cover grows — the text layout
+/// stays anchored to the original rectangle.
+///
+/// The growth is capped so the cover never crosses into the previous
+/// block's rectangle (`prev_bottom`, in capture coordinates), never
+/// crosses the next block's top (`next_top`), and never leaves the
+/// captured image. There is deliberately no horizontal growth: word
+/// rectangles are horizontally accurate in practice, and side growth
+/// is what could swallow a neighbouring column.
+pub fn cover_rect(
+    block: &Block,
+    prev_bottom: Option<i32>,
+    next_top: Option<i32>,
+    img_w: i32,
+    img_h: i32,
+) -> Block {
+    let mut pad_top = (block.line_height / COVER_PAD_TOP_DIVISOR)
+        .clamp(COVER_PAD_TOP_MIN, COVER_PAD_TOP_MAX)
+        .min(block.y.max(0));
+    if let Some(prev) = prev_bottom {
+        pad_top = pad_top.min((block.y - prev).max(0));
+    }
+    let block_bottom = block.y + block.h;
+    let mut pad_bottom = (block.line_height / COVER_PAD_BOTTOM_DIVISOR)
+        .clamp(COVER_PAD_BOTTOM_MIN, COVER_PAD_BOTTOM_MAX)
+        .min((img_h - block_bottom).max(0));
+    if let Some(next) = next_top {
+        pad_bottom = pad_bottom.min((next - block_bottom).max(0));
+    }
+    Block {
+        x: block.x,
+        y: block.y - pad_top,
+        w: block.w,
+        h: block.h + pad_top + pad_bottom,
+        text: block.text.clone(),
+        line_height: block.line_height,
+    }
+    .clamped_to_image(img_w, img_h)
+}
+
+/// Per-channel vertical step at which a pixel counts as a glyph
+/// edge for the cover extension scan. A glyph steps from background
+/// to ink within a pixel or two (a step of ~200 per channel); a
+/// smooth gradient steps by a unit or two per row and a hairline
+/// rule by a few dozen, so both stay below this and are never
+/// chased by the scan.
+const EXT_EDGE_STEP: i32 = 80;
+/// How far past a cover side edge the extension scan may walk, as a
+/// multiple of the line height. Losing a whole trailing word to the
+/// OCR rectangles costs well under one line height in practice; two
+/// is a generous cap that still cannot wander across a layout.
+const EXT_MAX_LINE_HEIGHTS: i32 = 2;
+
+/// Grow `cover` sideways so it also hides original glyphs that the
+/// OCR word rectangles lost entirely.
+///
+/// Measured cause (sample Q, synthetic diacritics): WinRT OCR
+/// returned only fragments of the line "The tall glyphs Á Ð Þ Ł Ą Ę
+/// rise high" — the words "rise"/"high" have no rectangles at all,
+/// so the block rectangle (the union of the line rectangles) ended
+/// mid-"high" and the final "h" stayed fully visible right of the
+/// cover. No fixed pad can size for a lost word; only the captured
+/// pixels know where the line's ink actually ends.
+///
+/// The scan walks outward from each side edge of the cover, within
+/// the block's own rows. It is seeded by glyph-edge pixels just
+/// inside the edge (something must actually be leaking across it)
+/// and follows ink columns whose edge rows stay within a quarter
+/// line height of the rows seen so far, crossing blank gaps of up
+/// to half a line height (word spaces) but no more. It stops at
+/// `left_limit`/`right_limit` (the nearest vertically-overlapping
+/// neighbour block on that side), at the image bounds, and after
+/// `EXT_MAX_LINE_HEIGHTS` line heights. The result feeds
+/// `analyze_cover` like any other cover: the widened ring's
+/// background is sampled and reconstructed the same way, and the
+/// text color still votes on the original block only.
+pub fn extend_cover_to_ink(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    block: &Block,
+    cover: &Block,
+    left_limit: Option<i32>,
+    right_limit: Option<i32>,
+) -> Block {
+    if img_w <= 0
+        || img_h <= 0
+        || pixels.len() != (img_w as usize) * (img_h as usize) * 4
+        || block.w <= 0
+        || block.h <= 0
+        || cover.w <= 0
+        || cover.h <= 0
+    {
+        return cover.clone();
+    }
+    let row0 = block.y.clamp(0, img_h);
+    let row1 = (block.y + block.h).clamp(row0, img_h);
+    if row1 <= row0 {
+        return cover.clone();
+    }
+    let rows = (row1 - row0) as usize;
+
+    // Glyph edge: the pixel steps away from a vertical neighbour by
+    // more than EXT_EDGE_STEP in at least one channel.
+    let edge_ink = |x: i32, y: i32| -> bool {
+        if x < 0 || x >= img_w {
+            return false;
+        }
+        let c = px_rgb(pixels, img_w, x, y);
+        let steps_from =
+            |o: [u8; 3]| (0..3).any(|i| (c[i] as i32 - o[i] as i32).abs() > EXT_EDGE_STEP);
+        (y > 0 && steps_from(px_rgb(pixels, img_w, x, y - 1)))
+            || (y + 1 < img_h && steps_from(px_rgb(pixels, img_w, x, y + 1)))
+    };
+    let ink_rows = |x: i32, out: &mut [bool]| {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = edge_ink(x, row0 + i as i32);
+        }
+    };
+
+    let lh = block.line_height.max(1);
+    let gap_tol = (lh / 2).max(8);
+    let row_tol = (lh / 4).max(4);
+    let max_ext = lh * EXT_MAX_LINE_HEIGHTS;
+
+    // Walk one side. `edge` is the cover's current edge on that side
+    // (exclusive right / inclusive left), `hard` the furthest edge
+    // position allowed, `dir` +1 for right, -1 for left. Returns the
+    // new edge position (unchanged when nothing leaks).
+    let walk = |edge: i32, hard: i32, dir: i32| -> i32 {
+        // Seed rows: glyph edges in the 8 columns just inside.
+        let mut active = vec![false; rows];
+        let mut col = vec![false; rows];
+        let mut seeded = false;
+        for k in 0..8 {
+            let x = if dir > 0 { edge - 1 - k } else { edge + k };
+            if x < 0 || x >= img_w {
+                continue;
+            }
+            ink_rows(x, &mut col);
+            for i in 0..rows {
+                if col[i] {
+                    active[i] = true;
+                    seeded = true;
+                }
+            }
+        }
+        if !seeded {
+            return edge;
+        }
+        // Rows reachable from the active set within row_tol.
+        let dilate = |active: &[bool]| -> Vec<bool> {
+            let mut out = vec![false; rows];
+            for i in 0..rows {
+                if active[i] {
+                    let lo = (i as i32 - row_tol).max(0) as usize;
+                    let hi = (i as i32 + row_tol).min(rows as i32 - 1) as usize;
+                    for slot in &mut out[lo..=hi] {
+                        *slot = true;
+                    }
+                }
+            }
+            out
+        };
+        let mut reach = dilate(&active);
+        let mut last_ink: Option<i32> = None;
+        let mut gap = 0;
+        // The first column outside the cover: the right edge is
+        // exclusive, the left edge is inclusive.
+        let mut x = if dir > 0 { edge } else { edge - 1 };
+        while (dir > 0 && x < hard) || (dir < 0 && x >= hard) {
+            ink_rows(x, &mut col);
+            let accepted = (0..rows).any(|i| col[i] && reach[i]);
+            if accepted {
+                last_ink = Some(x);
+                gap = 0;
+                for i in 0..rows {
+                    if col[i] {
+                        active[i] = true;
+                    }
+                }
+                reach = dilate(&active);
+            } else {
+                gap += 1;
+                if gap > gap_tol {
+                    break;
+                }
+            }
+            x += dir;
+        }
+        match last_ink {
+            // One column of margin past the last ink column.
+            Some(l) if dir > 0 => (l + 2).min(hard).max(edge),
+            Some(l) => (l - 1).max(hard).min(edge),
+            None => edge,
+        }
+    };
+
+    let right_edge = cover.x + cover.w;
+    let right_hard = right_limit
+        .unwrap_or(img_w)
+        .min(img_w)
+        .min(right_edge + max_ext)
+        .max(right_edge);
+    let new_right = walk(right_edge, right_hard, 1);
+    let left_hard = left_limit
+        .unwrap_or(0)
+        .max(0)
+        .max(cover.x - max_ext)
+        .min(cover.x);
+    let new_left = walk(cover.x, left_hard, -1);
+
+    if new_left == cover.x && new_right == right_edge {
+        return cover.clone();
+    }
+    Block {
+        x: new_left,
+        w: new_right - new_left,
+        ..cover.clone()
+    }
+    .clamped_to_image(img_w, img_h)
+}
+
+impl Block {
+    /// Intersect the rectangle with the image bounds (the size never
+    /// grows; a block hanging off an edge keeps its inside part).
+    fn clamped_to_image(self, img_w: i32, img_h: i32) -> Block {
+        let x = self.x.clamp(0, img_w.max(0));
+        let y = self.y.clamp(0, img_h.max(0));
+        let right = (self.x + self.w).clamp(x, img_w.max(x));
+        let bottom = (self.y + self.h).clamp(y, img_h.max(y));
+        Block {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+            ..self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str, x: i32, y: i32, w: i32, h: i32) -> OcrLine {
+        OcrLine {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+        }
+    }
+
+    fn block(x: i32, y: i32, w: i32, h: i32) -> Block {
+        Block {
+            x,
+            y,
+            w,
+            h,
+            text: String::new(),
+            line_height: h,
+        }
+    }
+
+    /// Build a BGRA buffer from a per-pixel RGB function.
+    fn image(w: i32, h: i32, f: impl Fn(i32, i32) -> [u8; 3]) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b] = f(x, y);
+                let idx = ((y * w + x) * 4) as usize;
+                out[idx] = b;
+                out[idx + 1] = g;
+                out[idx + 2] = r;
+                out[idx + 3] = 255;
+            }
+        }
+        out
+    }
+
+    // ---------- grouping ----------
+
+    #[test]
+    fn two_paragraphs_split_on_a_large_gap() {
+        let lines = vec![
+            line("line one", 0, 0, 200, 20),
+            line("line two", 0, 24, 200, 20),
+            line("next para", 0, 70, 200, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "line one line two");
+        assert_eq!((blocks[0].y, blocks[0].h), (0, 44));
+        assert_eq!(blocks[1].text, "next para");
+    }
+
+    #[test]
+    fn gap_of_exactly_one_line_height_does_not_split() {
+        let lines = vec![line("a", 0, 0, 100, 20), line("b", 0, 40, 100, 20)];
+        assert_eq!(group_lines(&lines).len(), 1);
+        let lines = vec![line("a", 0, 0, 100, 20), line("b", 0, 41, 100, 20)];
+        assert_eq!(group_lines(&lines).len(), 2);
+    }
+
+    #[test]
+    fn height_change_splits_only_beyond_forty_percent() {
+        // 20 -> 30: diff 10, 10*5=50 > 40 -> split (heading vs body)
+        let lines = vec![line("head", 0, 0, 100, 20), line("body", 0, 24, 100, 30)];
+        assert_eq!(group_lines(&lines).len(), 2);
+        // 20 -> 28: diff 8, 8*5=40, not > 40 -> one block
+        let lines = vec![line("a", 0, 0, 100, 20), line("b", 0, 24, 100, 28)];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn indent_jump_splits_only_beyond_one_line_height() {
+        let lines = vec![line("a", 0, 0, 100, 20), line("b", 21, 24, 100, 20)];
+        assert_eq!(group_lines(&lines).len(), 2);
+        let lines = vec![line("a", 0, 0, 100, 20), line("b", 20, 24, 100, 20)];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn unsorted_lines_are_sorted_and_junk_is_dropped() {
+        let lines = vec![
+            line("second", 0, 24, 100, 20),
+            line("   ", 0, 100, 100, 20),
+            line("first", 0, 0, 100, 20),
+            line("zero width", 0, 200, 0, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "first second");
+    }
+
+    #[test]
+    fn median_line_height_is_the_middle_value() {
+        let lines = vec![
+            line("a", 0, 0, 100, 18),
+            line("b", 0, 20, 100, 22),
+            line("c", 0, 44, 100, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].line_height, 20);
+    }
+
+    #[test]
+    fn median_line_height_averages_the_two_middle_values_for_even_counts() {
+        // Heights 20 and 28 stay in one block (diff 8*5 = 40, not > 40);
+        // the median of [20, 28] is 24, not the lower value 20.
+        let lines = vec![line("a", 0, 0, 100, 20), line("b", 0, 24, 100, 28)];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].line_height, 24);
+    }
+
+    #[test]
+    fn empty_input_groups_to_nothing() {
+        assert!(group_lines(&[]).is_empty());
+    }
+
+    // ---------- background & text color ----------
+
+    #[test]
+    fn flat_white_with_black_glyphs() {
+        // 40x40 white; block 10,10 20x10; a few black "glyph" pixels inside.
+        let img = image(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..20).contains(&y) && (x + y) % 3 == 0 {
+                [0, 0, 0]
+            } else {
+                [255, 255, 255]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.bg, BgFill::Flat([255, 255, 255]));
+        assert_eq!(a.text_color, [0, 0, 0]);
+    }
+
+    #[test]
+    fn colored_text_color_is_adopted_when_readable() {
+        let img = image(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..20).contains(&y) && (x + y) % 3 == 0 {
+                [200, 0, 0]
+            } else {
+                [255, 255, 255]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.bg, BgFill::Flat([255, 255, 255]));
+        assert_eq!(a.text_color, [200, 0, 0]);
+    }
+
+    #[test]
+    fn low_contrast_candidate_falls_back_to_black() {
+        let img = image(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..20).contains(&y) && (x + y) % 3 == 0 {
+                [200, 200, 200]
+            } else {
+                [255, 255, 255]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.text_color, [0, 0, 0]);
+    }
+
+    #[test]
+    fn dark_background_with_white_glyphs() {
+        let img = image(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..20).contains(&y) && (x + y) % 3 == 0 {
+                [255, 255, 255]
+            } else {
+                [0, 0, 0]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.bg, BgFill::Flat([0, 0, 0]));
+        assert_eq!(a.text_color, [255, 255, 255]);
+    }
+
+    #[test]
+    fn blue_on_dark_background_is_adopted() {
+        // The Steam-link blue of the bug report: contrast ~5.1 against
+        // the near-black page, well above MIN_CONTRAST, so the sampled
+        // color must survive as-is.
+        let img = image(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..20).contains(&y) && (x + y) % 3 == 0 {
+                [77, 150, 238]
+            } else {
+                [36, 36, 41]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.bg, BgFill::Flat([36, 36, 41]));
+        assert_eq!(a.text_color, [77, 150, 238]);
+    }
+
+    #[test]
+    fn low_contrast_on_dark_falls_back_to_white() {
+        // A gray barely lighter than the page (contrast ~1.7) is real
+        // ink but unreadable as a translation color: the fallback
+        // still applies on dark backgrounds.
+        let img = image(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..20).contains(&y) && (x + y) % 3 == 0 {
+                [70, 72, 80]
+            } else {
+                [36, 36, 41]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.text_color, [255, 255, 255]);
+    }
+
+    /// 240x130 dark page: a blue line over two white lines, glyph
+    /// pixels on the (x + y) % 3 pattern inside each line rect.
+    fn two_color_image() -> Vec<u8> {
+        image(240, 130, |x, y| {
+            let in_x = (20..220).contains(&x);
+            let glyph = (x + y) % 3 == 0;
+            if in_x && (10..34).contains(&y) && glyph {
+                [77, 150, 238]
+            } else if in_x && ((44..68).contains(&y) || (78..102).contains(&y)) && glyph {
+                [239, 239, 241]
+            } else {
+                [36, 36, 41]
+            }
+        })
+    }
+
+    #[test]
+    fn split_separates_blue_heading_from_white_body() {
+        let img = two_color_image();
+        let lines = vec![
+            line("heading", 20, 10, 200, 24),
+            line("body one", 20, 44, 200, 24),
+            line("body two", 20, 78, 200, 24),
+        ];
+        let merged = block(20, 10, 200, 92);
+        let blocks = split_blocks_by_line_color(&img, 240, 130, &lines, vec![merged]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "heading");
+        assert_eq!(blocks[1].text, "body one body two");
+        // Each run now votes its own color: the heading keeps its
+        // blue instead of drowning in the body's white majority.
+        assert_eq!(
+            analyze_block(&img, 240, 130, &blocks[0]).text_color,
+            [77, 150, 238]
+        );
+        assert_eq!(
+            analyze_block(&img, 240, 130, &blocks[1]).text_color,
+            [239, 239, 241]
+        );
+    }
+
+    #[test]
+    fn split_keeps_uniform_block_whole() {
+        let img = image(240, 130, |x, y| {
+            if (20..220).contains(&x)
+                && ((10..34).contains(&y) || (44..68).contains(&y))
+                && (x + y) % 3 == 0
+            {
+                [239, 239, 241]
+            } else {
+                [36, 36, 41]
+            }
+        });
+        let lines = vec![line("one", 20, 10, 200, 24), line("two", 20, 44, 200, 24)];
+        let merged = block(20, 10, 200, 58);
+        let blocks = split_blocks_by_line_color(&img, 240, 130, &lines, vec![merged.clone()]);
+        assert_eq!(blocks, vec![merged]);
+    }
+
+    #[test]
+    fn dominant_color_prefers_strong_ink_over_background_texture() {
+        // Hairline stripes (barely past the ink threshold) cover far
+        // more pixels than the sparse dark glyphs. A plain count would
+        // call the line gray; the distance-weighted vote must still
+        // find the glyph color.
+        let img = image(200, 60, |x, y| {
+            if (20..50).contains(&x) && (20..30).contains(&y) {
+                [10, 10, 10]
+            } else if y % 8 == 0 {
+                [215, 215, 215]
+            } else {
+                [255, 255, 255]
+            }
+        });
+        let line = line("glyphs", 0, 0, 200, 60);
+        let block = block(0, 0, 200, 60);
+        let bg = BgFill::Flat([255, 255, 255]);
+        let got = dominant_ink_color(&img, 200, 60, &line, &bg, &block, [255, 255, 255]);
+        assert_eq!(got, Some([10, 10, 10]));
+    }
+
+    #[test]
+    fn split_ignores_mere_shade_differences() {
+        // A dimmer second line (secondary text gray) is a shade, not
+        // a color change: dist^2 ~3400 stays under the split
+        // threshold, so the paragraph is not fragmented.
+        let img = image(240, 130, |x, y| {
+            let in_x = (20..220).contains(&x);
+            let glyph = (x + y) % 3 == 0;
+            if in_x && (10..34).contains(&y) && glyph {
+                [239, 239, 241]
+            } else if in_x && (44..68).contains(&y) && glyph {
+                [205, 205, 208]
+            } else {
+                [36, 36, 41]
+            }
+        });
+        let lines = vec![line("main", 20, 10, 200, 24), line("sub", 20, 44, 200, 24)];
+        let merged = block(20, 10, 200, 58);
+        let blocks = split_blocks_by_line_color(&img, 240, 130, &lines, vec![merged.clone()]);
+        assert_eq!(blocks, vec![merged]);
+    }
+
+    #[test]
+    fn gradient_background_is_reconstructed_by_interpolation() {
+        // Rows grade linearly black (top) -> white (bottom) over 40 rows.
+        let img = image(40, 40, |_x, y| {
+            let v = (y * 255 / 39) as u8;
+            [v, v, v]
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 15, 20, 10));
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        assert_eq!(fill.len(), 20 * 10 * 4);
+        // Center pixel (10, 5) of the block: true gradient value around
+        // row 20 is ~130; the interpolation must land close to it.
+        let idx = ((5 * 20 + 10) * 4) as usize;
+        let (b, g, r) = (fill[idx], fill[idx + 1], fill[idx + 2]);
+        for v in [r, g, b] {
+            assert!((122..=140).contains(&v), "center channel {v} not near 131");
+        }
+    }
+
+    #[test]
+    fn gradient_sampling_ignores_glyph_fringes_on_the_edge_lines() {
+        // Same vertical gradient as above, but the first two rows below
+        // the block carry bright "descender tip" pixels at a few
+        // columns. A single-line bottom sample would smear them
+        // through the fill; the median over the lines outside the edge
+        // must not.
+        let img = image(40, 40, |x, y| {
+            if (25..27).contains(&y) && (12..16).contains(&x) {
+                [255, 255, 0]
+            } else {
+                let v = (y * 255 / 39) as u8;
+                [v, v, v]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 15, 20, 10));
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        // No fill pixel may take on the fringe's yellow. The
+        // per-channel median can leave a faint tint where the fringe
+        // straddled the median, but the strong yellow (red minus blue
+        // of 255 in the fringe) must be gone: every pixel stays close
+        // to a gray of the underlying gradient.
+        for chunk in fill.chunks_exact(4) {
+            let (b, g, r) = (chunk[0] as i32, chunk[1] as i32, chunk[2] as i32);
+            assert!((r - b).abs() <= 24, "fringe tint leaked: r={r} g={g} b={b}");
+            assert!((r - g).abs() <= 24, "fringe tint leaked: r={r} g={g} b={b}");
+        }
+    }
+
+    /// Border-ring pixels of a gradient fill, as RGB.
+    fn fill_ring(fill: &[u8], w: i32, h: i32) -> Vec<(i32, i32, [u8; 3])> {
+        let mut out = Vec::new();
+        for py in 0..h {
+            for px in 0..w {
+                if px == 0 || py == 0 || px == w - 1 || py == h - 1 {
+                    let idx = ((py * w + px) * 4) as usize;
+                    out.push((px, py, [fill[idx + 2], fill[idx + 1], fill[idx]]));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gradient_fill_border_matches_the_true_background_on_linear_gradients() {
+        // Seam regression test: the interpolation weights are measured
+        // from the median anchors' effective positions (3 px beyond
+        // the near edge, 2 px beyond the far edge), so on a linear
+        // gradient the fill's border ring must reproduce the true
+        // background at those pixels. With border-anchored weights the
+        // ring sat ~1.5 slope-steps inside the truth (5 units at this
+        // slope) and every block showed a rectangular outline.
+        // Vertical gradient, slope 4/row.
+        let img = image(100, 90, |_x, y| {
+            let v = (y * 4).min(255) as u8;
+            [v, v, v]
+        });
+        let a = analyze_block(&img, 100, 90, &block(20, 30, 60, 30));
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        for (px, py, rgb) in fill_ring(&fill, 60, 30) {
+            let truth = ((30 + py) * 4).min(255) as i32;
+            for v in rgb {
+                assert!(
+                    (v as i32 - truth).abs() <= 1,
+                    "border pixel ({px},{py}) channel {v} vs true {truth}"
+                );
+            }
+        }
+        // Horizontal gradient, slope 3/col, different channels.
+        let img = image(100, 90, |x, _y| {
+            let v = (x * 3).min(255) as u8;
+            [v, 255 - v, 128]
+        });
+        let a = analyze_block(&img, 100, 90, &block(20, 30, 60, 30));
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        for (px, _py, rgb) in fill_ring(&fill, 60, 30) {
+            let truth = ((20 + px) * 3).min(255) as i32;
+            assert!((rgb[0] as i32 - truth).abs() <= 1);
+            assert!((rgb[1] as i32 - (255 - truth)).abs() <= 1);
+            assert!((rgb[2] as i32 - 128).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn gradient_fill_border_survives_two_line_glyph_fringe() {
+        // Fringe (descender tips, anti-aliasing) can reach 2 px past
+        // the OCR rectangles. The 5-line median must keep it out of
+        // the fill's border ring: a 3-line median leaks it as dark
+        // smears (measured ring error p95 of 30), so this test pins
+        // the wider sampling down.
+        let img = image(100, 90, |x, y| {
+            if (28..=29).contains(&y) || (60..=61).contains(&y) {
+                if x % 7 == 3 {
+                    return [0, 0, 0];
+                }
+            }
+            let v = (y * 2).min(255) as u8;
+            [v, v, v]
+        });
+        let a = analyze_block(&img, 100, 90, &block(20, 30, 60, 30));
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        for (px, py, rgb) in fill_ring(&fill, 60, 30) {
+            let truth = ((30 + py) * 2).min(255) as i32;
+            for v in rgb {
+                assert!(
+                    (v as i32 - truth).abs() <= 2,
+                    "border pixel ({px},{py}) channel {v} vs true {truth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_fill_is_full_block_size_even_at_the_image_edge() {
+        // Non-flat 100x100 image; the block hangs off the right edge.
+        // The fill must still be block.w * block.h * 4 bytes (the
+        // documented contract the GUI relies on).
+        let img = image(100, 100, |_x, y| {
+            let v = (y * 255 / 99) as u8;
+            [v, v, v]
+        });
+        let a = analyze_block(&img, 100, 100, &block(90, 10, 20, 10));
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        assert_eq!(fill.len(), 20 * 10 * 4);
+    }
+
+    #[test]
+    fn absurd_block_coordinates_yield_the_safe_default() {
+        // Must not panic (i32 overflow) in a debug build.
+        let img = vec![0u8, 0, 0, 255];
+        let a = analyze_block(&img, 1, 1, &block(i32::MAX, 0, 1, 1));
+        assert_eq!(a.bg, BgFill::Flat([255, 255, 255]));
+        assert_eq!(a.text_color, [0, 0, 0]);
+        let a = analyze_block(&img, 1, 1, &block(0, i32::MAX, 1, 1));
+        assert_eq!(a.bg, BgFill::Flat([255, 255, 255]));
+    }
+
+    #[test]
+    fn minority_band_contamination_stays_flat() {
+        // Flat white with 20 dark pixels sprinkled into the sampling band
+        // (row y=8 sits in the band above the block at y=10).
+        let img = image(40, 40, |x, y| {
+            if y == 8 && (10..30).contains(&x) {
+                [0, 0, 0]
+            } else {
+                [255, 255, 255]
+            }
+        });
+        let a = analyze_block(&img, 40, 40, &block(10, 10, 20, 10));
+        assert_eq!(a.bg, BgFill::Flat([255, 255, 255]));
+    }
+
+    #[test]
+    fn malformed_input_yields_the_safe_default() {
+        let a = analyze_block(&[0u8; 8], 40, 40, &block(0, 0, 10, 10));
+        assert_eq!(a.bg, BgFill::Flat([255, 255, 255]));
+        assert_eq!(a.text_color, [0, 0, 0]);
+    }
+
+    // ---------- luminance / contrast ----------
+
+    #[test]
+    fn luminance_and_contrast_endpoints() {
+        assert!((relative_luminance([255, 255, 255]) - 1.0).abs() < 1e-9);
+        assert_eq!(relative_luminance([0, 0, 0]), 0.0);
+        assert!((contrast_ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio([255, 255, 255], [0, 0, 0]) - 21.0).abs() < 0.01);
+    }
+
+    // ---------- fit rule ----------
+
+    const MEASURED: [(i32, i32); 11] = [
+        (100, 100),
+        (95, 95),
+        (90, 90),
+        (85, 85),
+        (80, 80),
+        (75, 75),
+        (70, 70),
+        (65, 65),
+        (60, 60),
+        (55, 55),
+        (50, 50),
+    ];
+
+    #[test]
+    fn fit_without_a_block_below_uses_full_size() {
+        assert_eq!(choose_fit(&MEASURED, 0, 40, None), (100, 100));
+    }
+
+    #[test]
+    fn fit_shrinks_only_until_the_collision_clears() {
+        // Block at top 0; next block top at 88: 100..90 collide, 85 fits.
+        assert_eq!(choose_fit(&MEASURED, 0, 40, Some(88)), (85, 85));
+    }
+
+    #[test]
+    fn fit_does_not_shrink_when_nothing_grows() {
+        // The original block (top 100, height 40) already overlaps the
+        // next block's top (138) and the text needs no growth: shrinking
+        // the font would change nothing about the overlap, so the full
+        // size must be kept.
+        let measured = [
+            (100, 30),
+            (95, 28),
+            (90, 26),
+            (85, 25),
+            (80, 23),
+            (75, 21),
+            (70, 20),
+        ];
+        assert_eq!(choose_fit(&measured, 100, 40, Some(138)), (100, 40));
+    }
+
+    #[test]
+    fn fit_accepts_overlap_at_the_floor_rather_than_cutting_text() {
+        assert_eq!(choose_fit(&MEASURED, 0, 40, Some(50)), (50, 50));
+    }
+
+    #[test]
+    fn fit_height_never_goes_below_the_block_height() {
+        assert_eq!(choose_fit(&[(100, 30)], 0, 40, None), (100, 40));
+        assert_eq!(choose_fit(&[], 0, 40, None), (100, 40));
+    }
+
+    // ---------- fit stages: within-height, then sideways ----------
+
+    #[test]
+    fn scale_fitting_height_prefers_the_largest_fitting_scale() {
+        // Block height 88: 100..90 need more, 85 is the first that fits.
+        assert_eq!(scale_fitting_height(&MEASURED, 88), Some(85));
+        assert_eq!(scale_fitting_height(&MEASURED, 100), Some(100));
+        assert_eq!(scale_fitting_height(&MEASURED, 50), Some(50));
+    }
+
+    #[test]
+    fn scale_fitting_height_is_none_when_even_the_floor_overflows() {
+        assert_eq!(scale_fitting_height(&MEASURED, 49), None);
+        assert_eq!(scale_fitting_height(&[], 100), None);
+    }
+
+    #[test]
+    fn expansion_side_picks_the_roomier_side() {
+        assert_eq!(expansion_side(300, 100), Some((true, 300)));
+        assert_eq!(expansion_side(100, 300), Some((false, 300)));
+        // Ties go right.
+        assert_eq!(expansion_side(200, 200), Some((false, 200)));
+        // One-sided room still expands.
+        assert_eq!(expansion_side(0, 50), Some((false, 50)));
+        assert_eq!(expansion_side(50, 0), Some((true, 50)));
+    }
+
+    #[test]
+    fn expansion_side_is_none_without_room() {
+        assert_eq!(expansion_side(0, 0), None);
+        assert_eq!(expansion_side(-10, -5), None);
+    }
+
+    #[test]
+    fn candidate_widths_grow_evenly_up_to_the_cap() {
+        assert_eq!(
+            candidate_widths(100, 80),
+            vec![110, 120, 130, 140, 150, 160, 170, 180]
+        );
+        // The last candidate is always exactly the cap.
+        assert_eq!(candidate_widths(100, 83).last(), Some(&183));
+        // Widths are strictly increasing even for tiny rooms.
+        let widths = candidate_widths(100, 3);
+        assert!(widths.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(widths.last(), Some(&103));
+    }
+
+    #[test]
+    fn candidate_widths_are_empty_without_room() {
+        assert!(candidate_widths(100, 0).is_empty());
+        assert!(candidate_widths(100, -20).is_empty());
+        assert!(candidate_widths(0, 100).is_empty());
+    }
+
+    #[test]
+    fn choose_wide_width_picks_the_narrowest_fitting_width() {
+        let measured = [(200, 300), (300, 220), (400, 180), (500, 150)];
+        assert_eq!(choose_wide_width(&measured, 200), Some(400));
+        assert_eq!(choose_wide_width(&measured, 300), Some(200));
+        assert_eq!(choose_wide_width(&measured, 149), None);
+        assert_eq!(choose_wide_width(&[], 200), None);
+    }
+
+    // ---------- font size ----------
+
+    #[test]
+    fn font_px_is_the_line_height_with_a_floor() {
+        // Physical pixels end to end: no scale division anymore.
+        assert_eq!(font_px_for(32), 32);
+        assert_eq!(font_px_for(20), 20);
+        assert_eq!(font_px_for(8), MIN_FONT_PX);
+        assert_eq!(font_px_for(0), MIN_FONT_PX);
+    }
+
+    // ---------- cover rect ----------
+
+    fn block_lh(x: i32, y: i32, w: i32, h: i32, line_height: i32) -> Block {
+        Block {
+            x,
+            y,
+            w,
+            h,
+            text: String::new(),
+            line_height,
+        }
+    }
+
+    #[test]
+    fn cover_grows_up_by_a_quarter_line_height_and_down_by_a_tenth() {
+        // line_height 40: pad_top 10, pad_bottom 4.
+        let b = block_lh(10, 100, 200, 80, 40);
+        let c = cover_rect(&b, None, None, 400, 400);
+        assert_eq!((c.x, c.y, c.w, c.h), (10, 90, 200, 94));
+    }
+
+    #[test]
+    fn cover_pads_are_clamped() {
+        // line_height 8: raw pads 2 and 0 -> clamped to 2 and 1.
+        let b = block_lh(10, 100, 200, 80, 8);
+        let c = cover_rect(&b, None, None, 400, 400);
+        assert_eq!((c.y, c.h), (98, 83));
+        // line_height 200: raw pads 50 and 20 -> clamped to 12 and 6.
+        let b = block_lh(10, 100, 200, 80, 200);
+        let c = cover_rect(&b, None, None, 400, 400);
+        assert_eq!((c.y, c.h), (88, 98));
+    }
+
+    #[test]
+    fn cover_never_crosses_into_the_previous_block() {
+        // Previous block ends 5 px above this block's top: the 10 px
+        // top pad shrinks to 5.
+        let b = block_lh(10, 100, 200, 80, 40);
+        let c = cover_rect(&b, Some(95), None, 400, 400);
+        assert_eq!(c.y, 95);
+        // Previous block already touching: no upward growth at all.
+        let c = cover_rect(&b, Some(100), None, 400, 400);
+        assert_eq!(c.y, 100);
+        // Previous block overlapping (adversarial): still no growth.
+        let c = cover_rect(&b, Some(120), None, 400, 400);
+        assert_eq!(c.y, 100);
+    }
+
+    #[test]
+    fn cover_never_crosses_the_next_block_or_the_image_edges() {
+        let b = block_lh(10, 100, 200, 80, 40);
+        // Next block starts 2 px below this block's bottom (180).
+        let c = cover_rect(&b, None, Some(182), 400, 400);
+        assert_eq!(c.y + c.h, 182);
+        // Block at the very top of the image: no upward growth.
+        let b = block_lh(10, 0, 200, 80, 40);
+        let c = cover_rect(&b, None, None, 400, 400);
+        assert_eq!(c.y, 0);
+        // Block ending at the image bottom: no downward growth.
+        let b = block_lh(10, 320, 200, 80, 40);
+        let c = cover_rect(&b, None, None, 400, 400);
+        assert_eq!(c.y + c.h, 400);
+    }
+
+    #[test]
+    fn cover_contains_the_original_block() {
+        let b = block_lh(50, 60, 120, 44, 22);
+        let c = cover_rect(&b, None, None, 400, 400);
+        assert!(c.x <= b.x && c.y <= b.y);
+        assert!(c.x + c.w >= b.x + b.w && c.y + c.h >= b.y + b.h);
+        assert_eq!(c.line_height, b.line_height);
+    }
+
+    // ---------- cover analysis ----------
+
+    #[test]
+    fn analyze_cover_sizes_the_gradient_fill_to_the_cover() {
+        // Vertical gradient (non-flat) over 100x100; block 20x10 at
+        // (10, 40) with line_height 20 -> cover pads 5 up / 2 down.
+        let img = image(100, 100, |_x, y| {
+            let v = (y * 255 / 99) as u8;
+            [v, v, v]
+        });
+        let b = block_lh(10, 40, 20, 10, 20);
+        let cover = cover_rect(&b, None, None, 100, 100);
+        assert_eq!((cover.y, cover.h), (35, 17));
+        let a = analyze_cover(&img, 100, 100, &b, &cover);
+        let BgFill::Gradient(fill) = a.bg else {
+            panic!("expected gradient fill, got {:?}", a.bg);
+        };
+        assert_eq!(fill.len(), (20 * 17 * 4) as usize);
+    }
+
+    #[test]
+    fn analyze_cover_samples_ink_from_the_original_block_only() {
+        // Flat white 100x100. The block (10,40,20,10) holds RED ink.
+        // BLUE junk sits in the cover's top ring (rows 35..40) — the
+        // ring the cover adds above the block. The text color must
+        // come from the block's red ink, never from the ring's blue.
+        let img = image(100, 100, |x, y| {
+            if (35..40).contains(&y) && (10..30).contains(&x) {
+                [0, 0, 200]
+            } else if (40..50).contains(&y) && (10..30).contains(&x) && (x + y) % 3 == 0 {
+                [200, 0, 0]
+            } else {
+                [255, 255, 255]
+            }
+        });
+        let b = block_lh(10, 40, 20, 10, 20);
+        let cover = cover_rect(&b, None, None, 100, 100);
+        let a = analyze_cover(&img, 100, 100, &b, &cover);
+        assert_eq!(a.text_color, [200, 0, 0]);
+    }
+
+    // ---------- cover extension to lost glyphs ----------
+
+    const INK: [u8; 3] = [10, 10, 10];
+    const PAPER: [u8; 3] = [255, 255, 255];
+
+    #[test]
+    fn extension_follows_a_crossing_glyph_and_a_detached_letter() {
+        // 300x120 white. Block (20,40,100,30) lh 30 -> cover x 20..120.
+        // A glyph crosses the right edge (ink 100..120, rows 45..65)
+        // and a detached letter sits at 126..140, rows 42..62 (blank
+        // gap of 6 columns, within the half-line-height tolerance).
+        let img = image(300, 120, |x, y| {
+            let glyph = (100..120).contains(&x) && (45..66).contains(&y);
+            let letter = (126..140).contains(&x) && (42..63).contains(&y);
+            if glyph || letter {
+                INK
+            } else {
+                PAPER
+            }
+        });
+        let b = block_lh(20, 40, 100, 30, 30);
+        let cover = cover_rect(&b, None, None, 300, 120);
+        assert_eq!(cover.x + cover.w, 120);
+        let ext = extend_cover_to_ink(&img, 300, 120, &b, &cover, None, None);
+        // Last ink column 139, plus one margin column.
+        assert_eq!(ext.x + ext.w, 141);
+        assert_eq!(ext.x, cover.x);
+    }
+
+    #[test]
+    fn extension_stops_at_a_wide_blank_gap() {
+        // Same crossing glyph, but the detached letter starts 25
+        // blank columns past the edge (gap tolerance is 15).
+        let img = image(300, 120, |x, y| {
+            let glyph = (100..120).contains(&x) && (45..66).contains(&y);
+            let letter = (145..160).contains(&x) && (42..63).contains(&y);
+            if glyph || letter {
+                INK
+            } else {
+                PAPER
+            }
+        });
+        let b = block_lh(20, 40, 100, 30, 30);
+        let cover = cover_rect(&b, None, None, 300, 120);
+        let ext = extend_cover_to_ink(&img, 300, 120, &b, &cover, None, None);
+        assert_eq!(ext.x + ext.w, 120);
+    }
+
+    #[test]
+    fn extension_needs_ink_crossing_the_edge() {
+        // Ink exists only well inside the block: nothing leaks, so
+        // the cover must not move even though ink is nearby.
+        let img = image(300, 120, |x, y| {
+            if (30..60).contains(&x) && (45..66).contains(&y) {
+                INK
+            } else {
+                PAPER
+            }
+        });
+        let b = block_lh(20, 40, 100, 30, 30);
+        let cover = cover_rect(&b, None, None, 300, 120);
+        let ext = extend_cover_to_ink(&img, 300, 120, &b, &cover, None, None);
+        assert_eq!((ext.x, ext.w), (cover.x, cover.w));
+    }
+
+    #[test]
+    fn extension_is_capped_by_the_neighbour_limit() {
+        // The detached letter would take the cover to 141, but the
+        // next block starts at x=130.
+        let img = image(300, 120, |x, y| {
+            let glyph = (100..120).contains(&x) && (45..66).contains(&y);
+            let letter = (126..140).contains(&x) && (42..63).contains(&y);
+            if glyph || letter {
+                INK
+            } else {
+                PAPER
+            }
+        });
+        let b = block_lh(20, 40, 100, 30, 30);
+        let cover = cover_rect(&b, None, None, 300, 120);
+        let ext = extend_cover_to_ink(&img, 300, 120, &b, &cover, None, Some(130));
+        assert_eq!(ext.x + ext.w, 130);
+    }
+
+    #[test]
+    fn extension_ignores_hairline_rules() {
+        // Horizontal hairlines every 4 rows stepping 255 -> 215 (a
+        // 40-step, below the 80 threshold): the scan must not chase
+        // them past the edge.
+        let img = image(300, 120, |x, y| {
+            if (100..120).contains(&x) && (45..66).contains(&y) {
+                INK
+            } else if y % 4 == 0 {
+                [215, 215, 215]
+            } else {
+                PAPER
+            }
+        });
+        let b = block_lh(20, 40, 100, 30, 30);
+        let cover = cover_rect(&b, None, None, 300, 120);
+        let ext = extend_cover_to_ink(&img, 300, 120, &b, &cover, None, None);
+        assert_eq!(ext.x + ext.w, 120);
+    }
+
+    #[test]
+    fn extension_mirrors_to_the_left() {
+        // A glyph crosses the left edge (ink 10..25, block starts at
+        // 20) and a detached letter sits at 2..7 (blank gap of 12
+        // columns from the edge... measured from the last outside
+        // column the walk crosses 12 blank columns, within 15).
+        let img = image(300, 120, |x, y| {
+            let glyph = (10..25).contains(&x) && (45..66).contains(&y);
+            let letter = (2..7).contains(&x) && (42..63).contains(&y);
+            if glyph || letter {
+                INK
+            } else {
+                PAPER
+            }
+        });
+        let b = block_lh(20, 40, 100, 30, 30);
+        let cover = cover_rect(&b, None, None, 300, 120);
+        assert_eq!(cover.x, 20);
+        let ext = extend_cover_to_ink(&img, 300, 120, &b, &cover, None, None);
+        // Last ink column 2, minus one margin column.
+        assert_eq!(ext.x, 1);
+        assert_eq!(ext.x + ext.w, cover.x + cover.w);
+    }
+}
