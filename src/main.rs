@@ -11,7 +11,10 @@ use std::time::Duration;
 use dokohon::appearance::{self, BgFill};
 use dokohon::config::{self, Config};
 use dokohon::gdi_capture;
-use dokohon::gemini::{GeminiTranslator, MockTranslator, Translator, MAX_PARALLEL_TRANSLATIONS};
+use dokohon::gemini::{
+    plan_translation_jobs, GeminiTranslator, MockTranslator, TranslationJob, Translator,
+    MAX_PARALLEL_TRANSLATIONS,
+};
 use dokohon::ocr;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -1241,10 +1244,13 @@ fn publish_block_chunk(
     }
 }
 
-/// Translate every block in AppState.blocks, with at most 4 workers
-/// pulling block indices from a shared counter. A block's failure is
-/// local to that block; only when ALL blocks fail does the host get
-/// WM_BLOCK_ALL_FAILED (the error text travels in trans.error).
+/// Translate every block in AppState.blocks. Workers pull jobs from
+/// a shared counter: a job is one block on its own request, or a
+/// batch of consecutive small blocks sharing one request (see
+/// gemini::plan_translation_jobs). Every block still resolves
+/// individually — a block's failure is local to that block, and only
+/// when ALL blocks fail does the host get WM_BLOCK_ALL_FAILED (the
+/// error text travels in trans.error).
 fn start_block_translations() {
     let Some((trans, generation, mock, api_key, model, host_raw, sources)) = with(|s| {
         let mut t = lock(&s.trans);
@@ -1276,111 +1282,276 @@ fn start_block_translations() {
     } else {
         Arc::new(GeminiTranslator::new(api_key.clone(), model))
     };
-    let sources = Arc::new(sources);
-    let next_index = Arc::new(AtomicUsize::new(0));
-    let resolved = Arc::new(AtomicUsize::new(0));
-    let failed_count = Arc::new(AtomicUsize::new(0));
-    let first_error = Arc::new(Mutex::new(String::new()));
+    let jobs = plan_translation_jobs(&sources);
+    let batch_count = jobs
+        .iter()
+        .filter(|j| matches!(j, TranslationJob::Batch(_)))
+        .count();
+    if batch_count > 0 {
+        log(&format!(
+            "planned {} jobs for {total} blocks ({batch_count} batches)",
+            jobs.len()
+        ));
+    }
+    let workers = Arc::new(TranslationWorkers {
+        trans,
+        generation,
+        translator,
+        sources: Arc::new(sources),
+        jobs,
+        host_raw,
+        api_key,
+        total_blocks: total,
+        next_job: AtomicUsize::new(0),
+        resolved: AtomicUsize::new(0),
+        failed_count: AtomicUsize::new(0),
+        first_error: Mutex::new(String::new()),
+    });
+    for _ in 0..workers.jobs.len().min(MAX_PARALLEL_TRANSLATIONS) {
+        let workers = workers.clone();
+        std::thread::spawn(move || workers.run());
+    }
+}
 
-    for _ in 0..total.min(MAX_PARALLEL_TRANSLATIONS) {
-        let trans = trans.clone();
-        let translator = translator.clone();
-        let sources = sources.clone();
-        let next_index = next_index.clone();
-        let resolved = resolved.clone();
-        let failed_count = failed_count.clone();
-        let first_error = first_error.clone();
-        let api_key = api_key.clone();
-        std::thread::spawn(move || {
-            // HWND is not Send: rebuild it from the raw handle here.
-            let host = HWND(host_raw as *mut c_void);
-            loop {
-                if lock(&trans).generation != generation {
-                    return; // a newer session owns the UI now
-                }
-                let index = next_index.fetch_add(1, Ordering::SeqCst);
-                if index >= total {
-                    return;
-                }
-                // A block whose window could not be created counts as
-                // failed without an API call.
-                let creation_failed = with(|s| {
-                    lock(&s.trans).generation != generation
-                        || s.blocks.get(index).map(|b| b.failed).unwrap_or(true)
-                })
-                .unwrap_or(true);
-                let outcome: Result<String, String> = if creation_failed {
-                    Err("block window creation failed".to_string())
-                } else {
-                    let mut full = String::new();
-                    let result = translator.translate_stream(&sources[index], &mut |delta| {
-                        full.push_str(delta);
-                        publish_block_chunk(&host, &trans, generation, index, &full);
-                    });
-                    match &result {
-                        Ok(_) => with_block(generation, index, |block| block.done = true),
-                        Err(_) => with_block(generation, index, |block| block.failed = true),
-                    }
-                    result
-                };
-                match &outcome {
-                    Ok(translated) => log(&format!(
-                        "block {index} translation ok: {} chars",
-                        redact(translated, &api_key).chars().count()
-                    )),
-                    Err(e) => log(&format!(
-                        "block {index} translation err: {}",
-                        redact(e, &api_key)
-                    )),
-                }
-                if !creation_failed {
-                    let message = if outcome.is_ok() {
-                        WM_BLOCK_DONE
-                    } else {
-                        WM_BLOCK_ERR
-                    };
+/// One translation session's shared worker state. Every field is
+/// either immutable after setup or atomic / locked, so the worker
+/// threads share a single Arc of this.
+struct TranslationWorkers {
+    trans: Arc<Mutex<TransState>>,
+    generation: u64,
+    translator: Arc<dyn Translator + Send + Sync>,
+    sources: Arc<Vec<String>>,
+    jobs: Vec<TranslationJob>,
+    host_raw: isize,
+    api_key: String,
+    total_blocks: usize,
+    next_job: AtomicUsize,
+    resolved: AtomicUsize,
+    failed_count: AtomicUsize,
+    first_error: Mutex<String>,
+}
+
+impl TranslationWorkers {
+    fn host(&self) -> HWND {
+        // HWND is not Send: rebuild it from the raw handle wherever
+        // it is needed.
+        HWND(self.host_raw as *mut c_void)
+    }
+
+    fn run(&self) {
+        loop {
+            if lock(&self.trans).generation != self.generation {
+                return; // a newer session owns the UI now
+            }
+            let job_index = self.next_job.fetch_add(1, Ordering::SeqCst);
+            let Some(job) = self.jobs.get(job_index) else {
+                return;
+            };
+            self.run_job(job);
+        }
+    }
+
+    fn run_job(&self, job: &TranslationJob) {
+        match job {
+            TranslationJob::Single(index) => {
+                let outcome = self.translate_single(*index);
+                self.log_outcome(*index, &outcome);
+                self.resolve(&outcome);
+            }
+            TranslationJob::Batch(indices) => self.run_batch(indices),
+        }
+    }
+
+    /// A block whose window could not be created counts as failed
+    /// without an API call (its `failed` flag was set at setup; the
+    /// generation half of the check keeps this session from touching
+    /// a newer session's blocks).
+    fn creation_failed(&self, index: usize) -> bool {
+        with(|s| {
+            lock(&s.trans).generation != self.generation
+                || s.blocks.get(index).map(|b| b.failed).unwrap_or(true)
+        })
+        .unwrap_or(true)
+    }
+
+    /// The per-block path: stream one block's translation, publishing
+    /// chunks as they arrive, and post the block's DONE/ERR. A
+    /// creation-failed block returns its error without any of that.
+    fn translate_single(&self, index: usize) -> Result<String, String> {
+        if self.creation_failed(index) {
+            return Err("block window creation failed".to_string());
+        }
+        let host = self.host();
+        let mut full = String::new();
+        let result = self
+            .translator
+            .translate_stream(&self.sources[index], &mut |delta| {
+                full.push_str(delta);
+                publish_block_chunk(&host, &self.trans, self.generation, index, &full);
+            });
+        match &result {
+            Ok(_) => with_block(self.generation, index, |block| block.done = true),
+            Err(_) => with_block(self.generation, index, |block| block.failed = true),
+        }
+        let message = if result.is_ok() {
+            WM_BLOCK_DONE
+        } else {
+            WM_BLOCK_ERR
+        };
+        unsafe {
+            let _ = PostMessageW(
+                Some(&host),
+                message,
+                WPARAM(self.generation as usize),
+                LPARAM(index as isize),
+            );
+        }
+        result
+    }
+
+    /// One batch of small blocks on a single request. The batch's
+    /// translations are published together when the request returns;
+    /// if the request fails or its response cannot be split back,
+    /// every block retries on its own request, where the usual
+    /// per-block failure isolation applies.
+    fn run_batch(&self, indices: &[usize]) {
+        // Creation-failed blocks resolve on their own first; they are
+        // never sent in the batch request.
+        let mut viable: Vec<usize> = Vec::new();
+        for &index in indices {
+            if self.creation_failed(index) {
+                let outcome = Err("block window creation failed".to_string());
+                self.log_outcome(index, &outcome);
+                self.resolve(&outcome);
+            } else {
+                viable.push(index);
+            }
+        }
+        if viable.len() < 2 {
+            for &index in &viable {
+                let outcome = self.translate_single(index);
+                self.log_outcome(index, &outcome);
+                self.resolve(&outcome);
+            }
+            return;
+        }
+        let texts: Vec<&str> = viable.iter().map(|&i| self.sources[i].as_str()).collect();
+        let chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+        log(&format!(
+            "batch request: {} blocks, {chars} chars",
+            viable.len()
+        ));
+        let batch_result = self.translator.translate_batch(&texts);
+        if lock(&self.trans).generation != self.generation {
+            // A newer session owns the UI now; every publish below
+            // would be discarded by the generation checks anyway, and
+            // the newer session has its own counters to resolve.
+            return;
+        }
+        match batch_result {
+            Ok(translations) if translations.len() == viable.len() => {
+                let host = self.host();
+                for (&index, translated) in viable.iter().zip(translations.iter()) {
+                    publish_block_chunk(&host, &self.trans, self.generation, index, translated);
+                    with_block(self.generation, index, |block| block.done = true);
                     unsafe {
                         let _ = PostMessageW(
                             Some(&host),
-                            message,
-                            WPARAM(generation as usize),
+                            WM_BLOCK_DONE,
+                            WPARAM(self.generation as usize),
                             LPARAM(index as isize),
                         );
                     }
-                }
-                // Resolve: failures are counted BEFORE the resolved counter
-                // so the last resolver sees the final failure count.
-                if outcome.is_err() {
-                    failed_count.fetch_add(1, Ordering::SeqCst);
-                    if let Err(e) = &outcome {
-                        let mut slot = lock(&first_error);
-                        if slot.is_empty() {
-                            *slot = e.clone();
-                        }
-                    }
-                }
-                if resolved.fetch_add(1, Ordering::SeqCst) + 1 == total {
-                    let failed = failed_count.load(Ordering::SeqCst);
-                    log(&format!(
-                        "translation session done: {} ok, {} failed",
-                        total - failed,
-                        failed
-                    ));
-                    if failed == total && lock(&trans).generation == generation {
-                        let error = lock(&first_error).clone();
-                        set_trans(|t| t.error = Some(error));
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(&host),
-                                WM_BLOCK_ALL_FAILED,
-                                WPARAM(generation as usize),
-                                LPARAM(0),
-                            );
-                        }
-                    }
+                    let outcome = Ok(translated.clone());
+                    self.log_outcome(index, &outcome);
+                    self.resolve(&outcome);
                 }
             }
+            Ok(translations) => {
+                // A translator that answers with the wrong number of
+                // translations breaks the batch contract; treat it
+                // like any other batch failure rather than letting
+                // the zip silently drop blocks (which would leave
+                // them unresolved and hang the session's completion).
+                log(&format!(
+                    "batch request returned {} translations for {} blocks, falling back to per-block requests",
+                    translations.len(),
+                    viable.len()
+                ));
+                self.fallback_to_singles(&viable);
+            }
+            Err(e) => {
+                log(&format!(
+                    "batch request failed, falling back to per-block requests: {}",
+                    redact(&e, &self.api_key)
+                ));
+                self.fallback_to_singles(&viable);
+            }
+        }
+    }
+
+    /// Retry a failed batch's blocks on their own requests, in
+    /// parallel: batching must not make the failure path slower than
+    /// the unbatched flow was. This worker waits for the retries, but
+    /// they do not queue up behind each other.
+    fn fallback_to_singles(&self, indices: &[usize]) {
+        std::thread::scope(|scope| {
+            for &index in indices {
+                scope.spawn(move || {
+                    let outcome = self.translate_single(index);
+                    self.log_outcome(index, &outcome);
+                    self.resolve(&outcome);
+                });
+            }
         });
+    }
+
+    fn log_outcome(&self, index: usize, outcome: &Result<String, String>) {
+        match outcome {
+            Ok(translated) => log(&format!(
+                "block {index} translation ok: {} chars",
+                redact(translated, &self.api_key).chars().count()
+            )),
+            Err(e) => log(&format!(
+                "block {index} translation err: {}",
+                redact(e, &self.api_key)
+            )),
+        }
+    }
+
+    /// Count one block's resolution. Failures are counted BEFORE the
+    /// resolved counter so the last resolver sees the final failure
+    /// count; when every block has resolved and every one failed, the
+    /// host is told to show the error (the first error's text).
+    fn resolve(&self, outcome: &Result<String, String>) {
+        if let Err(e) = outcome {
+            self.failed_count.fetch_add(1, Ordering::SeqCst);
+            let mut slot = lock(&self.first_error);
+            if slot.is_empty() {
+                *slot = e.clone();
+            }
+        }
+        if self.resolved.fetch_add(1, Ordering::SeqCst) + 1 == self.total_blocks {
+            let failed = self.failed_count.load(Ordering::SeqCst);
+            log(&format!(
+                "translation session done: {} ok, {} failed",
+                self.total_blocks - failed,
+                failed
+            ));
+            if failed == self.total_blocks && lock(&self.trans).generation == self.generation {
+                let error = lock(&self.first_error).clone();
+                set_trans(|t| t.error = Some(error));
+                let host = self.host();
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(&host),
+                        WM_BLOCK_ALL_FAILED,
+                        WPARAM(self.generation as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
     }
 }
 

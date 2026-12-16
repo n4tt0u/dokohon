@@ -8,6 +8,195 @@ pub trait Translator {
         text: &str,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<String, String>;
+
+    /// Translate several texts at once, returning exactly one
+    /// translation per input text, in the same order. Providers may
+    /// combine the texts into a single request; the default issues
+    /// one request per text and fails the whole batch on the first
+    /// error (the caller then falls back to per-text requests, where
+    /// the failure is isolated to the text that caused it).
+    fn translate_batch(&self, texts: &[&str]) -> Result<Vec<String>, String> {
+        texts
+            .iter()
+            .map(|text| self.translate_stream(text, &mut |_| {}))
+            .collect()
+    }
+}
+
+/// A block whose text is at most this many characters may share one
+/// API request with its neighbours. A short block's request time is
+/// dominated by per-request latency (TTFT) rather than generation,
+/// so merging short blocks removes whole request round-trips; a
+/// longer block generates long enough to keep its own request.
+pub const SMALL_BLOCK_MAX_CHARS: usize = 120;
+
+/// A batch holds at most this many blocks, so one batch's generation
+/// time stays comparable to a single medium block's request and
+/// several batches can still run in parallel under
+/// MAX_PARALLEL_TRANSLATIONS. Together with SMALL_BLOCK_MAX_CHARS
+/// this also bounds a batch's source text (currently 480 characters
+/// at most), so no separate character cap is needed.
+pub const BATCH_MAX_BLOCKS: usize = 4;
+
+/// One unit of translation work: a single block on its own request,
+/// or a run of consecutive small blocks sharing one request. The
+/// indices are block indices in reading order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslationJob {
+    Single(usize),
+    Batch(Vec<usize>),
+}
+
+/// Group consecutive small blocks into batches. A large block always
+/// gets its own job and breaks a run of small ones; a small block
+/// with no small neighbour stays a Single job, so batching only ever
+/// merges blocks that actually have company. A block whose text
+/// contains the batch framing marker (`<<<`) is never batched: the
+/// marker string inside a section could make the model restructure
+/// its answer, and a mis-split answer must never be shown — such a
+/// block keeps its own request, where no framing exists to collide
+/// with.
+pub fn plan_translation_jobs(texts: &[String]) -> Vec<TranslationJob> {
+    fn flush(run: &mut Vec<usize>, jobs: &mut Vec<TranslationJob>) {
+        match run.len() {
+            0 => {}
+            1 => jobs.push(TranslationJob::Single(run[0])),
+            _ => jobs.push(TranslationJob::Batch(run.clone())),
+        }
+        run.clear();
+    }
+
+    let mut jobs = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        let batchable = text.chars().count() <= SMALL_BLOCK_MAX_CHARS && !text.contains("<<<");
+        if !batchable {
+            flush(&mut run, &mut jobs);
+            jobs.push(TranslationJob::Single(index));
+            continue;
+        }
+        if run.len() >= BATCH_MAX_BLOCKS {
+            flush(&mut run, &mut jobs);
+        }
+        run.push(index);
+    }
+    flush(&mut run, &mut jobs);
+    jobs
+}
+
+/// Marker line introducing section `n` (1-based) of a batch request
+/// and of its response. The splitter treats any response it cannot
+/// map back exactly onto the requested sections as a failure, so a
+/// malformed answer degrades to per-block requests instead of
+/// showing wrong text; and plan_translation_jobs never batches a
+/// block whose own text contains the marker string, so the framing
+/// cannot collide with the content.
+pub fn batch_marker(n: usize) -> String {
+    format!("<<<{n}>>>")
+}
+
+/// The section number of a marker line, or None when the line is not
+/// exactly a canonical marker (only the spelling `batch_marker`
+/// produces counts).
+fn marker_number(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("<<<")?.strip_suffix(">>>")?;
+    let n: usize = inner.parse().ok()?;
+    if batch_marker(n) == trimmed {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Join blocks into one batch request text: each block preceded by
+/// its marker line.
+pub fn join_batch_text(texts: &[&str]) -> String {
+    let mut joined = String::new();
+    for (i, text) in texts.iter().enumerate() {
+        if i > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(&batch_marker(i + 1));
+        joined.push('\n');
+        joined.push_str(text);
+    }
+    joined
+}
+
+/// The system instruction for a batch: the base output-only rule, the
+/// section format the model must mirror, and one compactness target
+/// for the batch as a whole, derived from the summed block lengths
+/// the same way a single block's target is derived from its own.
+pub fn batch_system_instruction_for(texts: &[&str]) -> String {
+    let total: usize = texts.iter().map(|t| t.chars().count()).sum();
+    let target = concise_target_chars(total);
+    format!(
+        "{SYSTEM_INSTRUCTION} The text is divided into numbered sections, each introduced by a marker line such as <<<1>>>. Translate every section into Japanese and output the translations in exactly the same format: the same marker lines in the same order, each followed by that section's translation, and nothing else. Keep the translations compact: aim for at most about {target} characters in total."
+    )
+}
+
+pub fn build_batch_request_body(texts: &[&str]) -> Value {
+    json!({
+        "systemInstruction": {
+            "parts": [{ "text": batch_system_instruction_for(texts) }]
+        },
+        "contents": [
+            {
+                "parts": [{ "text": join_batch_text(texts) }]
+            }
+        ]
+    })
+}
+
+/// Split a batch response back into one translation per section.
+/// Returns None unless the response carries exactly the markers for
+/// sections 1..=expected, in order, each followed by a non-empty
+/// translation: a response that cannot be mapped back cleanly must
+/// never be shown, so anything else (a missing, duplicated or
+/// out-of-order marker, text before the first marker, an empty
+/// section) is a failure the caller falls back from.
+pub fn split_batch_response(response: &str, expected: usize) -> Option<Vec<String>> {
+    if expected == 0 {
+        return None;
+    }
+    let mut sections: Vec<Vec<String>> = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    let mut markers_seen = 0usize;
+    for line in response.lines() {
+        if let Some(n) = marker_number(line) {
+            // Markers must arrive strictly in order 1, 2, 3, ...:
+            // the only acceptable marker is the (markers_seen + 1)-th.
+            // Anything else is a deviation from the format.
+            markers_seen += 1;
+            if n != markers_seen {
+                return None;
+            }
+            if let Some(done) = current.take() {
+                sections.push(done);
+            }
+            current = Some(Vec::new());
+        } else if let Some(lines) = &mut current {
+            lines.push(line.to_string());
+        } else if !line.trim().is_empty() {
+            return None;
+        }
+    }
+    if let Some(done) = current.take() {
+        sections.push(done);
+    }
+    if sections.len() != expected {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected);
+    for lines in &sections {
+        let text = lines.join("\n").trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        out.push(text);
+    }
+    Some(out)
 }
 
 /// Maximum number of blocks translated in parallel in one session.
@@ -111,12 +300,14 @@ pub fn parse_sse_chunk_line(line: &str) -> Option<String> {
     }
 }
 
-impl Translator for GeminiTranslator {
-    fn translate_stream(
-        &self,
-        text: &str,
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<String, String> {
+impl GeminiTranslator {
+    /// POST one request body and stream the response text out through
+    /// `on_chunk`, returning the assembled text. Shared by the
+    /// single-block and batch paths so both get the same request
+    /// shape and error surfacing (a status error carries the response
+    /// body). What an empty assembled text means is each caller's own
+    /// decision, so it is not judged here.
+    fn post_stream(&self, body: &Value, on_chunk: &mut dyn FnMut(&str)) -> Result<String, String> {
         if self.api_key.is_empty() {
             return Err("APIキーが未設定です".into());
         }
@@ -125,7 +316,7 @@ impl Translator for GeminiTranslator {
             "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
             base, self.model
         );
-        let body = build_request_body(text).to_string();
+        let body = body.to_string();
 
         let response = self
             .agent
@@ -159,6 +350,17 @@ impl Translator for GeminiTranslator {
                 on_chunk(&delta);
             }
         }
+        Ok(full)
+    }
+}
+
+impl Translator for GeminiTranslator {
+    fn translate_stream(
+        &self,
+        text: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let full = self.post_stream(&build_request_body(text), on_chunk)?;
         if full.trim().is_empty() {
             // A stream can complete without any transport error while
             // carrying no text at all (a safety block answers with
@@ -169,6 +371,32 @@ impl Translator for GeminiTranslator {
             return Err("Gemini API returned no translation text (empty response)".to_string());
         }
         Ok(full)
+    }
+
+    fn translate_batch(&self, texts: &[&str]) -> Result<Vec<String>, String> {
+        if texts.len() < 2 {
+            // Nothing to combine; keep the single-request behaviour
+            // (including its empty-response error) for a lone text.
+            return texts
+                .iter()
+                .map(|text| self.translate_stream(text, &mut |_| {}))
+                .collect();
+        }
+        let full = self.post_stream(&build_batch_request_body(texts), &mut |_| {})?;
+        if full.trim().is_empty() {
+            // Same empty-response error as the single-block path (a
+            // safety block answers with no text at all), so the log
+            // names the real cause instead of a split failure.
+            return Err("Gemini API returned no translation text (empty response)".to_string());
+        }
+        // An unsplittable response is an error, never a partial
+        // result: the caller falls back to per-block requests.
+        split_batch_response(&full, texts.len()).ok_or_else(|| {
+            format!(
+                "Gemini batch response could not be split into {} translations",
+                texts.len()
+            )
+        })
     }
 }
 
@@ -323,5 +551,241 @@ mod tests {
         assert_eq!(full, MOCK_LONG_TEXT);
         // Long enough to overflow a typical block even at the fit floor.
         assert!(full.chars().count() > 150);
+    }
+
+    fn texts(sizes: &[usize]) -> Vec<String> {
+        sizes.iter().map(|&n| "x".repeat(n)).collect()
+    }
+
+    #[test]
+    fn plan_jobs_keeps_large_blocks_single() {
+        let jobs = plan_translation_jobs(&texts(&[300, 41, 285]));
+        assert_eq!(
+            jobs,
+            vec![
+                TranslationJob::Single(0),
+                TranslationJob::Single(1),
+                TranslationJob::Single(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_jobs_batches_consecutive_small_blocks() {
+        let jobs = plan_translation_jobs(&texts(&[41, 30, 285, 50, 60]));
+        assert_eq!(
+            jobs,
+            vec![
+                TranslationJob::Batch(vec![0, 1]),
+                TranslationJob::Single(2),
+                TranslationJob::Batch(vec![3, 4]),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_jobs_threshold_is_inclusive() {
+        // Exactly at the limit a block is still small; one char over
+        // and it keeps its own request (and breaks the run).
+        let jobs = plan_translation_jobs(&texts(&[120, 120, 121, 120]));
+        assert_eq!(
+            jobs,
+            vec![
+                TranslationJob::Batch(vec![0, 1]),
+                TranslationJob::Single(2),
+                TranslationJob::Single(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_jobs_caps_batch_size() {
+        // Six small blocks: the block-count cap splits them 4 + 2.
+        let jobs = plan_translation_jobs(&texts(&[10, 10, 10, 10, 10, 10]));
+        assert_eq!(
+            jobs,
+            vec![
+                TranslationJob::Batch(vec![0, 1, 2, 3]),
+                TranslationJob::Batch(vec![4, 5]),
+            ]
+        );
+        // Five blocks just under the small limit: the cap splits them
+        // 4 + 1, and the leftover lone small block degrades to Single.
+        // (4 blocks x 120 chars also bounds a batch's total source
+        // text to 480 chars; there is no separate character cap.)
+        let jobs = plan_translation_jobs(&texts(&[100, 100, 100, 100, 100]));
+        assert_eq!(
+            jobs,
+            vec![
+                TranslationJob::Batch(vec![0, 1, 2, 3]),
+                TranslationJob::Single(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_jobs_never_batches_text_containing_the_marker() {
+        // A block carrying the framing string keeps its own request
+        // and breaks the run, like a large block does.
+        let input: Vec<String> = vec![
+            "short one".to_string(),
+            "type <<<2>>> to continue".to_string(),
+            "another short".to_string(),
+            "and one more".to_string(),
+        ];
+        assert_eq!(
+            plan_translation_jobs(&input),
+            vec![
+                TranslationJob::Single(0),
+                TranslationJob::Single(1),
+                TranslationJob::Batch(vec![2, 3]),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_jobs_handles_empty_and_single_inputs() {
+        assert_eq!(plan_translation_jobs(&[]), vec![]);
+        assert_eq!(
+            plan_translation_jobs(&texts(&[10])),
+            vec![TranslationJob::Single(0)]
+        );
+        assert_eq!(
+            plan_translation_jobs(&texts(&[999])),
+            vec![TranslationJob::Single(0)]
+        );
+    }
+
+    #[test]
+    fn join_batch_text_marks_each_section() {
+        assert_eq!(
+            join_batch_text(&["Hello", "World"]),
+            "<<<1>>>\nHello\n<<<2>>>\nWorld"
+        );
+        assert_eq!(join_batch_text(&["Only"]), "<<<1>>>\nOnly");
+        assert_eq!(join_batch_text(&[]), "");
+    }
+
+    #[test]
+    fn build_batch_request_body_has_expected_shape() {
+        let v = build_batch_request_body(&["Hello", "World"]);
+        let system = v
+            .pointer("/systemInstruction/parts/0/text")
+            .and_then(|t| t.as_str())
+            .unwrap();
+        assert!(system.starts_with(SYSTEM_INSTRUCTION));
+        assert!(system.contains("<<<1>>>"));
+        // 10 source chars in total -> compactness target 12.
+        assert!(system.contains("at most about 12 characters in total"));
+        assert_eq!(
+            v.pointer("/contents/0/parts/0/text")
+                .and_then(|t| t.as_str())
+                .unwrap(),
+            "<<<1>>>\nHello\n<<<2>>>\nWorld"
+        );
+        assert!(v.get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn split_batch_response_roundtrips_a_wellformed_response() {
+        let response = "<<<1>>>\nこんにちは\n<<<2>>>\n世界\n";
+        assert_eq!(
+            split_batch_response(response, 2),
+            Some(vec!["こんにちは".to_string(), "世界".to_string()])
+        );
+    }
+
+    #[test]
+    fn split_batch_response_keeps_multiline_sections_together() {
+        let response = "<<<1>>>\n一行目\n二行目\n<<<2>>>\n次の訳";
+        assert_eq!(
+            split_batch_response(response, 2),
+            Some(vec!["一行目\n二行目".to_string(), "次の訳".to_string()])
+        );
+    }
+
+    #[test]
+    fn split_batch_response_tolerates_crlf_and_surrounding_blank_lines() {
+        let response = "\r\n<<<1>>>\r\n訳文\r\n<<<2>>>\r\nもう一つ\r\n";
+        assert_eq!(
+            split_batch_response(response, 2),
+            Some(vec!["訳文".to_string(), "もう一つ".to_string()])
+        );
+    }
+
+    #[test]
+    fn split_batch_response_rejects_unmappable_responses() {
+        // Missing second section.
+        assert_eq!(split_batch_response("<<<1>>>\n訳だけ", 2), None);
+        // Out-of-order markers.
+        assert_eq!(
+            split_batch_response("<<<2>>>\n先に二つ目\n<<<1>>>\n一つ目", 2),
+            None
+        );
+        // Duplicated marker.
+        assert_eq!(
+            split_batch_response("<<<1>>>\n一つ目\n<<<1>>>\nもう一度", 2),
+            None
+        );
+        // A marker repeated after its section was already closed.
+        assert_eq!(
+            split_batch_response("<<<1>>>\n一\n<<<2>>>\n二\n<<<2>>>\n二の続き", 2),
+            None
+        );
+        // A skipped section number.
+        assert_eq!(split_batch_response("<<<1>>>\n一\n<<<3>>>\n三", 3), None);
+        // Extra section beyond the expected count.
+        assert_eq!(
+            split_batch_response("<<<1>>>\n一\n<<<2>>>\n二\n<<<3>>>\n三", 2),
+            None
+        );
+        // Preamble before the first marker.
+        assert_eq!(
+            split_batch_response("はい、翻訳です。\n<<<1>>>\n一\n<<<2>>>\n二", 2),
+            None
+        );
+        // An empty section.
+        assert_eq!(split_batch_response("<<<1>>>\n\n<<<2>>>\n二", 2), None);
+        // No markers at all / empty response / zero expected.
+        assert_eq!(split_batch_response("ただの文章", 2), None);
+        assert_eq!(split_batch_response("", 2), None);
+        assert_eq!(split_batch_response("<<<1>>>\n一", 0), None);
+    }
+
+    #[test]
+    fn marker_number_accepts_only_the_canonical_spelling() {
+        assert_eq!(marker_number("<<<1>>>"), Some(1));
+        assert_eq!(marker_number("  <<<12>>>  "), Some(12));
+        assert_eq!(marker_number("<<<01>>>"), None);
+        assert_eq!(marker_number("<<< 1 >>>"), None);
+        assert_eq!(marker_number("<<1>>"), None);
+        assert_eq!(marker_number("<<<x>>>"), None);
+        assert_eq!(marker_number("text <<<1>>>"), None);
+    }
+
+    #[test]
+    fn default_batch_translates_each_text_separately() {
+        let t = MockTranslator;
+        let out = t.translate_batch(&["one", "two"]).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "これはテスト用の翻訳です。".to_string(),
+                "これはテスト用の翻訳です。".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn gemini_batch_without_key_is_an_error() {
+        let t = GeminiTranslator::new(String::new(), "m".into());
+        assert_eq!(
+            t.translate_batch(&["one", "two"]),
+            Err("APIキーが未設定です".to_string())
+        );
+        assert_eq!(
+            t.translate_batch(&["one"]),
+            Err("APIキーが未設定です".to_string())
+        );
     }
 }
