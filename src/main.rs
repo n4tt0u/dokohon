@@ -16,6 +16,7 @@ use dokohon::gemini::{
     MAX_PARALLEL_TRANSLATIONS,
 };
 use dokohon::ocr;
+use dokohon::text;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, GlobalFree, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
@@ -362,6 +363,12 @@ struct AppState {
     last_rect: Option<Rect>,
     trans: Arc<Mutex<TransState>>,
     blocks: Vec<BlockState>,
+    /// On-screen rectangles of the blocks the content filter skipped
+    /// in the current session. They have no window and are never
+    /// translated, but the fit rule's downward growth must still
+    /// treat them as occupied screen: their pixels are the original
+    /// content the user asked to leave untouched.
+    skipped_rects: Vec<Rect>,
     capture: Option<Arc<RetainedCapture>>,
     host_hwnd: isize,
     selection_hwnd: isize,
@@ -1033,8 +1040,49 @@ fn capture_and_translate(rect: Rect) {
         &lines,
         blocks,
     );
+    // Content filter: not every OCR block is text worth translating.
+    // Digit/symbol-only chunks (resource counters, "58/100"),
+    // roman-numeral tier labels and blocks that already contain
+    // Japanese are left completely untouched — no window, no API
+    // call — so selecting a whole game screen translates only the
+    // real text on it. The full list stays in `all_blocks` and keeps
+    // bounding the kept blocks' covers below: a skipped block's
+    // pixels are original screen content that must stay visible, so
+    // no neighbour's repaint or growth may cover them either.
+    let all_blocks = blocks;
+    let keep: Vec<bool> = all_blocks
+        .iter()
+        .map(|b| text::is_translatable_text(&b.text))
+        .collect();
+    let kept_indices: Vec<usize> = keep
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k)
+        .map(|(i, _)| i)
+        .collect();
+    let skipped_rects: Vec<Rect> = all_blocks
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| !**k)
+        .map(|(b, _)| Rect {
+            x: rect.x + b.x,
+            y: rect.y + b.y,
+            w: b.w,
+            h: b.h,
+        })
+        .collect();
+    if !skipped_rects.is_empty() {
+        log(&format!(
+            "skipped {} block(s) that are not translatable text",
+            skipped_rects.len()
+        ));
+    }
+    let blocks: Vec<appearance::Block> = kept_indices
+        .iter()
+        .map(|&i| all_blocks[i].clone())
+        .collect();
     if blocks.is_empty() {
-        log("no text found in the selection");
+        log("no translatable text found in the selection");
         return show_message("テキストが見つかりませんでした".to_string());
     }
     // Same config-error semantics as the old single-window flow: a parse
@@ -1064,9 +1112,14 @@ fn capture_and_translate(rect: Rect) {
     for (index, block) in blocks.iter().enumerate() {
         // The background cover: the block rect grown by cover_rect so
         // glyph tops that overshoot the OCR rectangles are repainted
-        // too. Neighbours in reading order bound the growth.
-        let prev_bottom = index.checked_sub(1).map(|p| blocks[p].y + blocks[p].h);
-        let next_top = blocks.get(index + 1).map(|n| n.y);
+        // too. Neighbours in reading order bound the growth — taken
+        // from `all_blocks`, so blocks the content filter skipped
+        // bound the growth exactly as before and stay uncovered.
+        let orig = kept_indices[index];
+        let prev_bottom = orig
+            .checked_sub(1)
+            .map(|p| all_blocks[p].y + all_blocks[p].h);
+        let next_top = all_blocks.get(orig + 1).map(|n| n.y);
         let cover = appearance::cover_rect(
             block,
             prev_bottom,
@@ -1079,22 +1132,19 @@ fn capture_and_translate(rect: Rect) {
         // without rectangles) can stick out past the block's sides.
         // Follow the actual ink, capped by the nearest block that
         // overlaps this block's rows on each side.
-        let left_limit = blocks
+        let left_limit = all_blocks
             .iter()
             .enumerate()
             .filter(|(j, o)| {
-                *j != index
-                    && o.y < block.y + block.h
-                    && block.y < o.y + o.h
-                    && o.x + o.w <= block.x
+                *j != orig && o.y < block.y + block.h && block.y < o.y + o.h && o.x + o.w <= block.x
             })
             .map(|(_, o)| o.x + o.w)
             .max();
-        let right_limit = blocks
+        let right_limit = all_blocks
             .iter()
             .enumerate()
             .filter(|(j, o)| {
-                *j != index
+                *j != orig
                     && o.y < block.y + block.h
                     && block.y < o.y + o.h
                     && o.x >= block.x + block.w
@@ -1208,7 +1258,10 @@ fn capture_and_translate(rect: Rect) {
         }
     }
     let first_hwnd = states.iter().find(|b| b.hwnd != 0).map(|b| b.hwnd);
-    with(|s| s.blocks = states);
+    with(|s| {
+        s.blocks = states;
+        s.skipped_rects = skipped_rects;
+    });
     if let Some(raw) = first_hwnd {
         let hwnd = HWND(raw as *mut c_void);
         unsafe {
@@ -1605,7 +1658,11 @@ fn show_all_failed() {
 /// Destroy all block windows and their gradient bitmaps, and forget
 /// the blocks. UI thread only (window destruction).
 fn dismiss_blocks() {
-    let old = with(|s| std::mem::take(&mut s.blocks)).unwrap_or_default();
+    let old = with(|s| {
+        s.skipped_rects.clear();
+        std::mem::take(&mut s.blocks)
+    })
+    .unwrap_or_default();
     for block in old {
         unsafe {
             if block.hwnd != 0 {
@@ -2044,7 +2101,12 @@ unsafe fn fit_block(index: usize) {
                     .map(|(i, b)| (i, b.rect))
                     .collect();
                 let position = live.iter().position(|(i, _)| *i == index)?;
-                let rects: Vec<Rect> = live.iter().map(|(_, r)| *r).collect();
+                let mut rects: Vec<Rect> = live.iter().map(|(_, r)| *r).collect();
+                // Skipped blocks have no window, but their pixels
+                // are original content: they bound growth exactly
+                // like a live block below. Appended last so the
+                // live blocks' positions stay valid.
+                rects.extend(s.skipped_rects.iter().copied());
                 next_block_top(&rects, position)
             })
             .flatten();
@@ -2590,6 +2652,7 @@ unsafe fn run() {
             generation: 0,
         })),
         blocks: Vec::new(),
+        skipped_rects: Vec::new(),
         capture: None,
         host_hwnd: host.0 as isize,
         selection_hwnd: selection.as_ref().map(|h| h.0 as isize).unwrap_or(0),
