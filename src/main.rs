@@ -1109,6 +1109,7 @@ fn capture_and_translate(rect: Rect) {
     // in physical pixels.
     let mut states: Vec<BlockState> = Vec::new();
     let mut sampled_colors: Vec<[u8; 3]> = Vec::new();
+    let mut sampled_bgs: Vec<[u8; 3]> = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         // The background cover: the block rect grown by cover_rect so
         // glyph tops that overshoot the OCR rectangles are repainted
@@ -1168,6 +1169,7 @@ fn capture_and_translate(rect: Rect) {
             &cover,
         );
         sampled_colors.push(sampled.text_color);
+        sampled_bgs.push(appearance::bg_average(&sampled.bg));
         let on_screen = Rect {
             x: rect.x + block.x,
             y: rect.y + block.y,
@@ -1218,7 +1220,7 @@ fn capture_and_translate(rect: Rect) {
     // each row's own sampled values, which read as ragged jitter on
     // a list. Document-like selections get no plan and keep the
     // per-block reproduction exactly as before.
-    if let Some(plan) = appearance::plan_list_unification(&blocks, &sampled_colors) {
+    if let Some(plan) = appearance::plan_list_unification(&blocks, &sampled_colors, &sampled_bgs) {
         let unified = plan.members.iter().filter(|m| **m).count();
         for (state, member) in states.iter_mut().zip(&plan.members) {
             if *member {
