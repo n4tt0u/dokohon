@@ -48,10 +48,20 @@ fn is_cjk_char(c: char) -> bool {
 /// for nothing either way: "Cost:" qualifies through "Cost",
 /// "58/100" fails for having no letters at all, and "II/III" fails
 /// because both of its runs are numerals.
+///
+/// One exception: a dotted numeric string — at least two dots and a
+/// digit, the shape of a version number — needs a run of three
+/// letters. OCR garbles such strings' letters freely (a real
+/// "v1.2.0" was read as "vl.2.o" and its "vl" run posed as a
+/// word). Real words inside dotted names are longer
+/// ("file.name2.txt" still qualifies through "file" and "name").
 fn token_is_word(token: &str) -> bool {
-    fn run_is_word(run: &str) -> bool {
-        run.chars().count() >= 2 && !is_roman_numeral(run)
+    let dotted_numeric =
+        token.matches('.').count() >= 2 && token.chars().any(|c| c.is_ascii_digit());
+    fn run_is_word(run: &str, min_len: usize) -> bool {
+        run.chars().count() >= min_len && !is_roman_numeral(run)
     }
+    let min_len = if dotted_numeric { 3 } else { 2 };
     let mut start: Option<usize> = None;
     for (i, c) in token.char_indices() {
         if c.is_alphabetic() {
@@ -59,13 +69,13 @@ fn token_is_word(token: &str) -> bool {
                 start = Some(i);
             }
         } else if let Some(s) = start.take() {
-            if run_is_word(&token[s..i]) {
+            if run_is_word(&token[s..i], min_len) {
                 return true;
             }
         }
     }
     match start {
-        Some(s) => run_is_word(&token[s..]),
+        Some(s) => run_is_word(&token[s..], min_len),
         None => false,
     }
 }
@@ -248,6 +258,20 @@ mod tests {
             "DLC", "CIVIL", "DIM", "IL", "Lv", "Lv.5", "Lv 10", "CD", "Civ", "MIX", "XL", "CI-V",
             "CD-1", "VIX", "IIII",
         ] {
+            assert!(is_translatable_text(text), "should keep: {text:?}");
+        }
+    }
+
+    #[test]
+    fn dotted_numeric_strings_are_not_translatable() {
+        // Version numbers and measurements whose letters are short
+        // fragments — real ones and the shapes OCR garbles them
+        // into — carry no word worth translating.
+        for text in ["vl.2.o", "10.0.0.1", "v2.0b", "1.2.3b"] {
+            assert!(!is_translatable_text(text), "should skip: {text:?}");
+        }
+        // Dotted names with real words in them still qualify.
+        for text in ["file.name2.txt", "dokohon.1.1.rs"] {
             assert!(is_translatable_text(text), "should keep: {text:?}");
         }
     }
