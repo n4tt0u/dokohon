@@ -946,6 +946,44 @@ fn text_height(line_count: usize, px: i32, pitch: i32) -> i32 {
     }
 }
 
+/// Tighten the fit rule's sideways-expansion bounds by the blocks
+/// sharing `rect`'s rows: on each side, the nearest obstacle edge on
+/// that side (the right edge of a block ending at or before `rect`
+/// starts, the left edge of a block starting at or after `rect` ends).
+/// An obstacle that overlaps `rect` horizontally counts on BOTH
+/// sides — its edges land inside `rect`, so the budgets measured
+/// from the cover come out negative and the expansion stage declines
+/// (negative rooms are clamped by `expansion_side`): original pixels
+/// interleaved with the block's own rectangle leave no safe sideways
+/// room at all. Obstacles in other rows do not count. The result
+/// never widens the hard bounds: a neighbour's repaint — above all a
+/// block the content filter skipped, whose pixels are original
+/// screen content — must stay uncovered, exactly as the downward
+/// stage already guarantees.
+fn sideways_obstacle_bounds(
+    rect: Rect,
+    obstacles: &[Rect],
+    hard_left: i32,
+    hard_right: i32,
+) -> (i32, i32) {
+    let mut left = hard_left;
+    let mut right = hard_right;
+    for o in obstacles {
+        if o.y >= rect.y + rect.h || rect.y >= o.y + o.h {
+            continue;
+        }
+        if o.x + o.w <= rect.x {
+            left = left.max(o.x + o.w);
+        } else if o.x >= rect.x + rect.w {
+            right = right.min(o.x);
+        } else {
+            left = left.max(o.x + o.w);
+            right = right.min(o.x);
+        }
+    }
+    (left, right)
+}
+
 /// The top edge of the nearest block below `rects[i]` whose horizontal
 /// range overlaps it — the fit rule's collision limit for block i.
 fn next_block_top(rects: &[Rect], i: usize) -> Option<i32> {
@@ -2041,13 +2079,27 @@ unsafe fn fit_block(index: usize) {
             let floor_pitch = (floor_px as f64 * LINE_PITCH_FACTOR).round() as i32;
             // Expansion stays inside the captured image (its pixels
             // are the only background source) and inside the virtual
-            // screen (a window cannot live outside it).
+            // screen (a window cannot live outside it). It also stops
+            // at the blocks the content filter skipped in the same
+            // rows: their pixels are original content that must stay
+            // visible, exactly as the downward stage below already
+            // guarantees. (Live blocks are not bounds here — sideways
+            // interplay between translation windows is the fit rule's
+            // long-standing behaviour, and bounding by them pushed
+            // small blocks into worse downward spills in testing.)
             let screen = virtual_screen();
-            let bound_left = cap.origin.x.max(screen.x);
-            let bound_right = (cap.origin.x + cap.width).min(screen.x + screen.w);
-            if let Some((expand_left, room)) =
-                appearance::expansion_side(rect.x - bound_left, bound_right - (rect.x + rect.w))
-            {
+            let hard_left = cap.origin.x.max(screen.x);
+            let hard_right = (cap.origin.x + cap.width).min(screen.x + screen.w);
+            let obstacles: Vec<Rect> = with(|s| s.skipped_rects.clone()).unwrap_or_default();
+            let (bound_left, bound_right) =
+                sideways_obstacle_bounds(rect, &obstacles, hard_left, hard_right);
+            // The budget is measured from the cover's edges: the
+            // growth is applied to the cover, so the cover is what
+            // must stay inside the bounds.
+            if let Some((expand_left, room)) = appearance::expansion_side(
+                base_cover.x - bound_left,
+                bound_right - (base_cover.x + base_cover.w),
+            ) {
                 let font = font_for(floor_px);
                 let previous = SelectObject(hdc, font);
                 let mut wide_measured: Vec<(i32, i32)> = Vec::new();
@@ -2965,6 +3017,125 @@ mod tests {
         // Block 1 is below but horizontally disjoint; block 2 is above.
         assert_eq!(next_block_top(&rects, 0), None);
         assert_eq!(next_block_top(&rects, 9), None);
+    }
+
+    #[test]
+    fn sideways_bounds_stop_at_the_nearest_neighbour_in_the_same_rows() {
+        let me = Rect {
+            x: 500,
+            y: 100,
+            w: 150,
+            h: 30,
+        };
+        let obstacles = [
+            // Same rows, ends before `me` starts: bounds the left.
+            Rect {
+                x: 300,
+                y: 100,
+                w: 113,
+                h: 38,
+            },
+            // Same rows but farther left: not the nearest, no effect.
+            Rect {
+                x: 0,
+                y: 100,
+                w: 100,
+                h: 30,
+            },
+            // Same rows, starts after `me` ends: bounds the right.
+            Rect {
+                x: 800,
+                y: 105,
+                w: 200,
+                h: 30,
+            },
+        ];
+        assert_eq!(
+            sideways_obstacle_bounds(me, &obstacles, 0, 2000),
+            (413, 800)
+        );
+    }
+
+    #[test]
+    fn sideways_bounds_ignore_other_rows() {
+        let me = Rect {
+            x: 500,
+            y: 100,
+            w: 150,
+            h: 30,
+        };
+        let obstacles = [
+            // Different rows entirely.
+            Rect {
+                x: 300,
+                y: 300,
+                w: 113,
+                h: 38,
+            },
+        ];
+        assert_eq!(
+            sideways_obstacle_bounds(me, &obstacles, 10, 2000),
+            (10, 2000)
+        );
+        assert_eq!(sideways_obstacle_bounds(me, &[], 10, 2000), (10, 2000));
+    }
+
+    #[test]
+    fn sideways_bounds_treat_touching_edges_as_zero_room() {
+        // Adjacent table cells share an edge exactly: the obstacle's
+        // right edge == rect.x leaves no room on that side (the
+        // bound IS the block's own edge), and likewise on the right.
+        let me = Rect {
+            x: 500,
+            y: 100,
+            w: 150,
+            h: 30,
+        };
+        let left_touch = [Rect {
+            x: 300,
+            y: 100,
+            w: 200,
+            h: 30,
+        }];
+        assert_eq!(
+            sideways_obstacle_bounds(me, &left_touch, 0, 2000),
+            (500, 2000)
+        );
+        let right_touch = [Rect {
+            x: 650,
+            y: 100,
+            w: 100,
+            h: 30,
+        }];
+        assert_eq!(
+            sideways_obstacle_bounds(me, &right_touch, 0, 2000),
+            (0, 650)
+        );
+    }
+
+    #[test]
+    fn sideways_bounds_block_both_sides_for_an_overlapping_obstacle() {
+        // An obstacle interleaved with the block's own rectangle
+        // (bounding boxes of neighbouring blocks can overlap even
+        // when their lines cannot) leaves no safe sideways room:
+        // both bounds land inside the rect, so the budgets measured
+        // from the cover come out negative and expansion declines.
+        let me = Rect {
+            x: 500,
+            y: 100,
+            w: 150,
+            h: 30,
+        };
+        let obstacles = [Rect {
+            x: 550,
+            y: 100,
+            w: 200,
+            h: 30,
+        }];
+        assert_eq!(
+            sideways_obstacle_bounds(me, &obstacles, 0, 2000),
+            (750, 550)
+        );
     }
 
     #[test]
