@@ -587,6 +587,110 @@ pub fn split_blocks_by_line_color(
     out
 }
 
+/// How many single-line rows a selection needs before it can count
+/// as a list at all. Below this, per-block reproduction stays in
+/// charge: a title plus a few short lines is a document fragment,
+/// not a list.
+const LIST_MIN_ROWS: usize = 6;
+
+/// The outcome of [`plan_list_unification`]: one shared font size and
+/// text color for the rows of a list-like selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListUnification {
+    /// Font size (capture px, the `font_px_for` scale) every member
+    /// row renders at.
+    pub font_px: i32,
+    /// Text color every member row renders in.
+    pub text_color: [u8; 3],
+    /// Membership per input block, parallel to the slices passed in.
+    /// Non-members (multi-line blocks, rows far from the shared size)
+    /// keep their own size and color.
+    pub members: Vec<bool>,
+}
+
+/// Decide whether a selection is a list of similar one-line rows —
+/// app sidebars, channel lists, menus — and if so, how to render
+/// the rows uniformly.
+///
+/// Per-block reproduction copies each row's own sampled size and ink
+/// color, which on a list means unread rows in large white, read
+/// rows in smaller gray, plus a pixel or two of measurement jitter
+/// per line: the translations come out ragged even though the
+/// original list reads as one consistent column. When the selection
+/// is list-like, the rows instead share the median row size and the
+/// dominant row color. Anything that is not a row of the list — a
+/// multi-line block, or a single line far above the shared size such
+/// as a heading — keeps its own appearance, and non-list selections
+/// are untouched (None). Background fills are not part of the plan:
+/// each block keeps its own sampled background.
+///
+/// `text_colors` holds each block's sampled text color, parallel to
+/// `blocks`.
+pub fn plan_list_unification(blocks: &[Block], text_colors: &[[u8; 3]]) -> Option<ListUnification> {
+    if blocks.len() != text_colors.len() || blocks.len() < LIST_MIN_ROWS {
+        return None;
+    }
+    // A row is a single-line block: its height is one line height,
+    // with slack for the union rect of a line's word boxes.
+    let is_row: Vec<bool> = blocks
+        .iter()
+        .map(|b| b.line_height > 0 && b.h > 0 && b.h * 2 <= b.line_height * 3)
+        .collect();
+    let rows = is_row.iter().filter(|r| **r).count();
+    // Rows must dominate the selection, not just be present in it.
+    if rows < LIST_MIN_ROWS || rows * 5 < blocks.len() * 3 {
+        return None;
+    }
+    // The shared size is the rows' median; rows cluster around it.
+    // A row outside ±1/3 of the median (a heading among rows, say)
+    // is not part of the list's rhythm and stays exempt.
+    let mut row_sizes: Vec<i32> = blocks
+        .iter()
+        .zip(&is_row)
+        .filter(|(_, r)| **r)
+        .map(|(b, _)| font_px_for(b.line_height))
+        .collect();
+    let median = median_px(&mut row_sizes);
+    let mut members = vec![false; blocks.len()];
+    let mut member_sizes: Vec<i32> = Vec::new();
+    let mut member_colors: Vec<[u8; 3]> = Vec::new();
+    for (i, b) in blocks.iter().enumerate() {
+        if !is_row[i] {
+            continue;
+        }
+        let px = font_px_for(b.line_height);
+        if px * 3 >= median * 2 && px * 3 <= median * 4 {
+            members[i] = true;
+            member_sizes.push(px);
+            member_colors.push(text_colors[i]);
+        }
+    }
+    // The cluster must BE the list: at least the minimum row count on
+    // its own, and at least two thirds of all rows.
+    if member_sizes.len() < LIST_MIN_ROWS || member_sizes.len() * 3 < rows * 2 {
+        return None;
+    }
+    let font_px = median_px(&mut member_sizes);
+    let (text_color, _) = mode_color(&member_colors)?;
+    Some(ListUnification {
+        font_px,
+        text_color,
+        members,
+    })
+}
+
+/// Median of a non-empty slice of pixel sizes; for an even count the
+/// two middle values are averaged, matching `make_block`'s median.
+fn median_px(values: &mut [i32]) -> i32 {
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2
+    }
+}
+
 /// WCAG relative luminance of an sRGB color.
 pub fn relative_luminance(rgb: [u8; 3]) -> f64 {
     fn linear(channel: u8) -> f64 {
@@ -1628,6 +1732,176 @@ mod tests {
     }
 
     // ---------- cover rect ----------
+
+    /// Build a one-line row block: height equals its line height.
+    fn row(y: i32, line_height: i32) -> Block {
+        block_lh(0, y, 300, line_height, line_height)
+    }
+
+    #[test]
+    fn list_unification_unifies_a_discord_like_list() {
+        // Nine rows with a few px of size jitter and a mix of
+        // read-gray and unread-white ink, gray in the majority.
+        let sizes = [30, 32, 30, 34, 32, 30, 32, 34, 32];
+        let gray = [128, 132, 138];
+        let white = [219, 221, 225];
+        let mut blocks = Vec::new();
+        let mut colors = Vec::new();
+        for (i, lh) in sizes.iter().enumerate() {
+            blocks.push(row(i as i32 * 44, *lh));
+            colors.push(if i % 3 == 2 { white } else { gray });
+        }
+        let plan = plan_list_unification(&blocks, &colors).expect("list-like");
+        // Median of the jittered sizes, and the dominant color.
+        assert_eq!(plan.font_px, 32);
+        assert_eq!(plan.text_color, gray);
+        assert!(plan.members.iter().all(|m| *m));
+    }
+
+    #[test]
+    fn list_unification_picks_the_dominant_color() {
+        let white = [230, 230, 230];
+        let gray = [120, 124, 130];
+        let mut blocks = Vec::new();
+        let mut colors = Vec::new();
+        for i in 0..8 {
+            blocks.push(row(i * 40, 30));
+            colors.push(if i < 3 { white } else { gray });
+        }
+        let plan = plan_list_unification(&blocks, &colors).expect("list-like");
+        assert_eq!(plan.text_color, gray);
+        assert_eq!(plan.font_px, 30);
+    }
+
+    #[test]
+    fn list_unification_exempts_a_large_heading_row() {
+        let mut blocks = vec![block_lh(0, 0, 300, 64, 64)];
+        let mut colors = vec![[80, 140, 230]];
+        for i in 0..8 {
+            blocks.push(row(100 + i * 44, 30));
+            colors.push([200, 200, 200]);
+        }
+        let plan = plan_list_unification(&blocks, &colors).expect("list-like");
+        assert!(!plan.members[0], "heading keeps its own appearance");
+        assert!(plan.members[1..].iter().all(|m| *m));
+        assert_eq!(plan.font_px, 30);
+        assert_eq!(plan.text_color, [200, 200, 200]);
+    }
+
+    #[test]
+    fn list_unification_leaves_documents_alone() {
+        // A heading over three five-line paragraphs: one row only.
+        let blocks = vec![
+            block_lh(0, 0, 300, 48, 48),
+            block_lh(0, 60, 300, 140, 28),
+            block_lh(0, 220, 300, 140, 28),
+            block_lh(0, 380, 300, 140, 28),
+        ];
+        let colors = vec![[0, 0, 0]; 4];
+        assert!(plan_list_unification(&blocks, &colors).is_none());
+    }
+
+    #[test]
+    fn list_unification_needs_enough_rows() {
+        let blocks: Vec<Block> = (0..5).map(|i| row(i * 40, 30)).collect();
+        let colors = vec![[200, 200, 200]; 5];
+        assert!(plan_list_unification(&blocks, &colors).is_none());
+    }
+
+    #[test]
+    fn list_unification_requires_rows_to_dominate() {
+        // Six rows but also six paragraph blocks: rows are only half
+        // of the selection, so it is not a list.
+        let mut blocks: Vec<Block> = (0..6).map(|i| row(i * 40, 30)).collect();
+        for i in 0..6 {
+            blocks.push(block_lh(0, 300 + i * 160, 300, 140, 28));
+        }
+        let colors = vec![[200, 200, 200]; 12];
+        assert!(plan_list_unification(&blocks, &colors).is_none());
+    }
+
+    #[test]
+    fn list_unification_rejects_two_size_groups() {
+        // Half the rows at one size, half at triple: no single
+        // cluster is the list.
+        let mut blocks = Vec::new();
+        for i in 0..4 {
+            blocks.push(row(i * 40, 20));
+        }
+        for i in 0..4 {
+            blocks.push(row(200 + i * 70, 60));
+        }
+        let colors = vec![[200, 200, 200]; 8];
+        assert!(plan_list_unification(&blocks, &colors).is_none());
+    }
+
+    #[test]
+    fn list_unification_rejects_mismatched_inputs() {
+        let blocks: Vec<Block> = (0..8).map(|i| row(i * 40, 30)).collect();
+        let colors = vec![[200, 200, 200]; 7];
+        assert!(plan_list_unification(&blocks, &colors).is_none());
+        assert!(plan_list_unification(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn list_unification_fires_at_exactly_sixty_percent_rows() {
+        // 6 rows + 4 paragraphs: rows are exactly 60% of the blocks,
+        // the dominance boundary, and the plan still fires.
+        let mut blocks: Vec<Block> = (0..6).map(|i| row(i * 40, 30)).collect();
+        for i in 0..4 {
+            blocks.push(block_lh(0, 300 + i * 160, 300, 140, 28));
+        }
+        let colors = vec![[200, 200, 200]; 10];
+        let plan = plan_list_unification(&blocks, &colors).expect("boundary fires");
+        assert_eq!(plan.members.iter().filter(|m| **m).count(), 6);
+    }
+
+    #[test]
+    fn list_unification_fires_at_exactly_two_thirds_cluster() {
+        // 9 rows: 6 at the shared size, 3 far above it. The cluster
+        // is exactly two thirds of the rows, the boundary.
+        let mut blocks: Vec<Block> = (0..6).map(|i| row(i * 40, 30)).collect();
+        for i in 0..3 {
+            blocks.push(row(300 + i * 100, 90));
+        }
+        let colors = vec![[200, 200, 200]; 9];
+        let plan = plan_list_unification(&blocks, &colors).expect("boundary fires");
+        assert_eq!(plan.members.iter().filter(|m| **m).count(), 6);
+        assert_eq!(plan.font_px, 30);
+    }
+
+    #[test]
+    fn list_unification_size_band_edges_are_inclusive() {
+        // Median 30: a 40px row sits exactly at +1/3 (member), a 41px
+        // row just outside (exempt). A row whose height is exactly
+        // 1.5x its line height still counts as single-line.
+        let mut blocks: Vec<Block> = (0..6).map(|i| row(i * 40, 30)).collect();
+        blocks.push(row(300, 40));
+        blocks.push(row(360, 41));
+        blocks.push(block_lh(0, 420, 300, 45, 30));
+        let colors = vec![[200, 200, 200]; 9];
+        let plan = plan_list_unification(&blocks, &colors).expect("list-like");
+        assert!(plan.members[6], "40px is exactly at the band edge");
+        assert!(!plan.members[7], "41px is outside the band");
+        assert!(plan.members[8], "height exactly 1.5x line height is a row");
+        assert_eq!(plan.font_px, 30);
+    }
+
+    #[test]
+    fn list_unification_ignores_degenerate_blocks() {
+        // Zero line height / zero height blocks are never rows and
+        // never panic the planner.
+        let mut blocks: Vec<Block> = (0..8).map(|i| row(i * 40, 30)).collect();
+        blocks.push(block_lh(0, 400, 300, 0, 0));
+        blocks.push(block_lh(0, 440, 300, 30, 0));
+        let colors = vec![[200, 200, 200]; 10];
+        let plan = plan_list_unification(&blocks, &colors).expect("list-like");
+        assert!(!plan.members[8]);
+        assert!(!plan.members[9]);
+        let zeros: Vec<Block> = (0..8).map(|i| block_lh(0, i * 40, 300, 0, 0)).collect();
+        let colors = vec![[200, 200, 200]; 8];
+        assert!(plan_list_unification(&zeros, &colors).is_none());
+    }
 
     fn block_lh(x: i32, y: i32, w: i32, h: i32, line_height: i32) -> Block {
         Block {

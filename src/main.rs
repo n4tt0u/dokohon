@@ -1060,6 +1060,7 @@ fn capture_and_translate(rect: Rect) {
     // origin; on screen they sit at selection origin + offset, still
     // in physical pixels.
     let mut states: Vec<BlockState> = Vec::new();
+    let mut sampled_colors: Vec<[u8; 3]> = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         // The background cover: the block rect grown by cover_rect so
         // glyph tops that overshoot the OCR rectangles are repainted
@@ -1116,6 +1117,7 @@ fn capture_and_translate(rect: Rect) {
             block,
             &cover,
         );
+        sampled_colors.push(sampled.text_color);
         let on_screen = Rect {
             x: rect.x + block.x,
             y: rect.y + block.y,
@@ -1159,6 +1161,25 @@ fn capture_and_translate(rect: Rect) {
             done: false,
             failed: false,
         });
+    }
+
+    // List-like selections (app sidebars, channel lists, menus)
+    // render their rows at one shared size and text color instead of
+    // each row's own sampled values, which read as ragged jitter on
+    // a list. Document-like selections get no plan and keep the
+    // per-block reproduction exactly as before.
+    if let Some(plan) = appearance::plan_list_unification(&blocks, &sampled_colors) {
+        let unified = plan.members.iter().filter(|m| **m).count();
+        for (state, member) in states.iter_mut().zip(&plan.members) {
+            if *member {
+                state.font_px = plan.font_px;
+                state.text_color = rgb(plan.text_color[0], plan.text_color[1], plan.text_color[2]);
+            }
+        }
+        log(&format!(
+            "list-like selection: unified {unified} rows at {}px, color {:?}",
+            plan.font_px, plan.text_color
+        ));
     }
 
     // Show the windows background-first: the English disappears under
