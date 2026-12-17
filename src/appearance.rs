@@ -29,21 +29,32 @@ pub struct Block {
 /// 2. the line-start x jumps by more than 1.0x the previous height,
 /// 3. the line height changes by more than 40%.
 /// All comparisons are strict: exactly at the threshold does not split.
+///
+/// One more rule sits above the pairwise ones: a line that belongs to
+/// a center-aligned run (see `centered_run_membership`) always forms
+/// its own block, and the run is fenced off from the lines around it.
+/// A menu column is not a paragraph — merging its items produces one
+/// block whose translation reflows as wrapped prose instead of
+/// landing item by item.
 pub fn group_lines(lines: &[OcrLine]) -> Vec<Block> {
     let mut sorted: Vec<&OcrLine> = lines
         .iter()
         .filter(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0)
         .collect();
     sorted.sort_by(|a, b| a.y.cmp(&b.y).then(a.x.cmp(&b.x)));
+    let centered = centered_run_membership(&sorted);
 
     let mut blocks: Vec<Block> = Vec::new();
     let mut current: Vec<&OcrLine> = Vec::new();
     let mut prev: Option<&OcrLine> = None;
-    for line in sorted {
+    for (i, &line) in sorted.iter().enumerate() {
         if let Some(p) = prev {
             let gap = line.y - (p.y + p.h);
-            let split =
+            let mut split =
                 gap > p.h || (line.x - p.x).abs() > p.h || (line.h - p.h).abs() * 5 > p.h * 2;
+            if centered[i] || centered[i - 1] {
+                split = true;
+            }
             if split {
                 blocks.push(make_block(&current));
                 current = Vec::new();
@@ -56,6 +67,197 @@ pub fn group_lines(lines: &[OcrLine]) -> Vec<Block> {
         blocks.push(make_block(&current));
     }
     blocks
+}
+
+/// Minimum number of lines in a center-aligned run. Two stacked
+/// centered lines (a title and its subtitle) stay an ordinary
+/// geometric decision; three or more rhythmically identical rows
+/// are a menu, not a paragraph.
+const CENTERED_RUN_MIN: usize = 3;
+
+/// Mark the lines that belong to a center-aligned run: at least
+/// [`CENTERED_RUN_MIN`] consecutive lines whose centers stay within
+/// a quarter line height of each other, whose vertical pitch is
+/// uniform (every pitch within [2/3, 3/2] of the previous pitch and
+/// of the run's median pitch), and whose left AND right edges each
+/// wander by at least one line height across the run.
+///
+/// Centered text is the mirror image of a paragraph: constant
+/// center, both edges wandering as the widths change. Every
+/// paragraph form fails at least one condition —
+/// - left-aligned / ragged-right: the left edges coincide (no left
+///   wander), and the centers drift with the widths;
+/// - justified: both edges coincide (no wander at all);
+/// - right-aligned: the right edges coincide (no right wander);
+/// - first-line indent / hanging indent: only one line's edge
+///   moves, so the center spread and the still edge give it away.
+///
+/// Growth (center + pitch only) can overshoot into a neighbouring
+/// element that happens to share the center — a full-width
+/// paragraph directly above or below the menu — so the grown run
+/// is trimmed at both ends before it is accepted:
+/// - an end line that continues a same-box stretch (its box matches
+///   a neighbour's within a few px, in a chain of at least two such
+///   pairs) is a paragraph line, not a menu item. A single same-box
+///   pair at an end loses only its outer line to the trim; with a
+///   long enough run behind it, the inner line is still marked.
+/// - an end line whose removal more than halves the center spread
+///   is an outlier against the run's tight core (a header whose
+///   center is a few px off the menu's).
+/// - if the median-pitch check fails, the end whose pitch deviates
+///   most from the median is dropped, whichever end that is, and
+///   the trimmed run is re-validated.
+/// Trimming may reduce the run below the minimum; it is then
+/// rejected and the scan retries from the next line, which is how
+/// a menu hiding behind a trimmed header is still found whole.
+///
+/// A centered poem or address block DOES qualify and is split into
+/// per-line blocks on purpose: each line keeps its own position and
+/// is translated on its own, which preserves the layout better than
+/// one merged block whose translation reflows — and the small-block
+/// batching still groups the API calls, so little context is lost.
+fn centered_run_membership(sorted: &[&OcrLine]) -> Vec<bool> {
+    let n = sorted.len();
+    let mut member = vec![false; n];
+    // Doubled center coordinate (2*x + w) keeps halves exact in i32.
+    let center2 = |l: &OcrLine| 2 * l.x + l.w;
+    // Two lines with (nearly) the same box: the signature of a
+    // paragraph continuing. A few px of slack for OCR jitter.
+    let same_box =
+        |a: &OcrLine, b: &OcrLine| (a.x - b.x).abs() <= 3 && ((a.x + a.w) - (b.x + b.w)).abs() <= 3;
+    let median = |values: &mut Vec<i32>| {
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    let spread = |lo: usize, hi: usize| {
+        let mut mn = i32::MAX;
+        let mut mx = i32::MIN;
+        for l in &sorted[lo..=hi] {
+            let c = center2(l);
+            mn = mn.min(c);
+            mx = mx.max(c);
+        }
+        mx - mn
+    };
+    let mut start = 0;
+    while start + CENTERED_RUN_MIN <= n {
+        // Grow the longest run starting at `start` that keeps the
+        // center spread and the pairwise pitch rhythm.
+        let mut end = start; // inclusive
+        let mut c_min = center2(sorted[start]);
+        let mut c_max = c_min;
+        let mut pitches: Vec<i32> = Vec::new();
+        while end + 1 < n {
+            let pitch = sorted[end + 1].y - sorted[end].y;
+            if pitch <= 0 {
+                break;
+            }
+            if let Some(&last) = pitches.last() {
+                if pitch * 3 < last * 2 || pitch * 2 > last * 3 {
+                    break;
+                }
+            }
+            let nc = center2(sorted[end + 1]);
+            let lo_c = c_min.min(nc);
+            let hi_c = c_max.max(nc);
+            let mut heights: Vec<i32> = sorted[start..=end + 1].iter().map(|l| l.h).collect();
+            // Center spread in doubled px may not exceed half the
+            // run's median line height (a quarter height in px).
+            if hi_c - lo_c > median(&mut heights) / 2 {
+                break;
+            }
+            c_min = lo_c;
+            c_max = hi_c;
+            pitches.push(pitch);
+            end += 1;
+        }
+        if end + 1 - start < CENTERED_RUN_MIN {
+            start += 1;
+            continue;
+        }
+        // Validate the grown run, trimming the ends as described
+        // above. `ps` holds the pitches between lo..=hi and shrinks
+        // in step with the trims.
+        let mut lo = start;
+        let mut hi = end;
+        let mut ps: Vec<i32> = pitches;
+        let accepted = 'validate: loop {
+            // Edge trims, repeated until neither end moves.
+            loop {
+                if hi <= lo {
+                    break;
+                }
+                let head_out = same_box(sorted[lo], sorted[lo + 1])
+                    || (lo >= 2
+                        && same_box(sorted[lo - 1], sorted[lo])
+                        && same_box(sorted[lo - 2], sorted[lo - 1]))
+                    || spread(lo, hi) > spread(lo + 1, hi) * 2;
+                if head_out {
+                    lo += 1;
+                    ps.remove(0);
+                    continue;
+                }
+                let tail_out = (hi + 1 < n && same_box(sorted[hi], sorted[hi + 1]))
+                    || (hi >= lo + 2
+                        && same_box(sorted[hi - 1], sorted[hi])
+                        && same_box(sorted[hi - 2], sorted[hi - 1]))
+                    || spread(lo, hi) > spread(lo, hi - 1) * 2;
+                if tail_out {
+                    hi -= 1;
+                    ps.pop();
+                    continue;
+                }
+                break;
+            }
+            if hi + 1 - lo < CENTERED_RUN_MIN {
+                break 'validate false;
+            }
+            // The pairwise pitch check can chain gradual drift, so
+            // the whole run must also sit within [2/3, 3/2] of its
+            // median pitch.
+            let mut sorted_ps = ps.clone();
+            let med = median(&mut sorted_ps);
+            if ps.iter().all(|&p| p * 3 >= med * 2 && p * 2 <= med * 3) {
+                // Final check: BOTH edges must actually wander. One
+                // still edge means an aligned paragraph, not a menu.
+                let run = &sorted[lo..=hi];
+                let left_wander =
+                    run.iter().map(|l| l.x).max().unwrap() - run.iter().map(|l| l.x).min().unwrap();
+                let right_wander = run.iter().map(|l| l.x + l.w).max().unwrap()
+                    - run.iter().map(|l| l.x + l.w).min().unwrap();
+                let mut heights: Vec<i32> = run.iter().map(|l| l.h).collect();
+                let median_h = median(&mut heights);
+                break 'validate left_wander >= median_h && right_wander >= median_h;
+            }
+            if hi + 1 - lo <= CENTERED_RUN_MIN {
+                break 'validate false;
+            }
+            // Drop the end whose pitch deviates most from the
+            // median (a spacing element drifting away from the
+            // menu, at either end), then re-validate.
+            let dev = |p: i32| {
+                let p = p as f64;
+                let m = med as f64;
+                (p / m).max(m / p)
+            };
+            if dev(ps[0]) > dev(ps[ps.len() - 1]) {
+                lo += 1;
+                ps.remove(0);
+            } else {
+                hi -= 1;
+                ps.pop();
+            }
+        };
+        if accepted {
+            for m in member.iter_mut().take(hi + 1).skip(lo) {
+                *m = true;
+            }
+            start = hi + 1;
+            continue;
+        }
+        start += 1;
+    }
+    member
 }
 
 fn make_block(lines: &[&OcrLine]) -> Block {
@@ -1205,6 +1407,329 @@ mod tests {
     #[test]
     fn empty_input_groups_to_nothing() {
         assert!(group_lines(&[]).is_empty());
+    }
+
+    // ---------- centered runs (menus) ----------
+
+    #[test]
+    fn centered_menu_lines_split_into_one_block_per_item() {
+        // The measured geometry of a real game menu (diagnosis probe,
+        // 2026-12-17): nine centered items, centers within 4px, pitch
+        // ~86px, widths varying 5x. The pairwise rules merged them
+        // into 3 blocks; the centered-run rule must give 9.
+        let lines = vec![
+            line("S uadO erations", 117, 55, 524, 56),
+            line("Disband Squad", 162, 141, 433, 73),
+            line("Form New Squad", 134, 227, 493, 72),
+            line("Reorder Squads", 155, 313, 451, 71),
+            line("Unit Status", 219, 406, 322, 47),
+            line("Use Item", 255, 491, 248, 48),
+            line("Change Class", 194, 570, 372, 72),
+            line("Dismiss Unit", 198, 662, 365, 48),
+            line("Exit", 330, 748, 105, 47),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 9);
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "S uadO erations",
+                "Disband Squad",
+                "Form New Squad",
+                "Reorder Squads",
+                "Unit Status",
+                "Use Item",
+                "Change Class",
+                "Dismiss Unit",
+                "Exit",
+            ]
+        );
+        // Same-color neighbours the color split could not separate
+        // are individual blocks now.
+        assert_eq!(blocks[4].text, "Unit Status");
+        assert_eq!(blocks[5].text, "Use Item");
+        assert_eq!(blocks[6].text, "Change Class");
+        assert_eq!(blocks[7].text, "Dismiss Unit");
+    }
+
+    #[test]
+    fn left_aligned_paragraph_with_short_last_line_stays_merged() {
+        let lines = vec![
+            line("The quick brown fox jumps", 0, 0, 400, 20),
+            line("over the lazy dog and runs", 0, 24, 400, 20),
+            line("through the forest all day", 0, 48, 400, 20),
+            line("long.", 0, 72, 150, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].text,
+            "The quick brown fox jumps over the lazy dog and runs through the forest all day long."
+        );
+    }
+
+    #[test]
+    fn ragged_right_paragraph_stays_merged() {
+        // Left edges coincide (no wander) even though widths and
+        // centers drift: not a centered run.
+        let lines = vec![
+            line("alpha bravo charlie", 0, 0, 400, 20),
+            line("delta echo foxtrot", 0, 24, 380, 20),
+            line("golf hotel india", 0, 48, 395, 20),
+            line("juliett kilo", 0, 72, 200, 20),
+        ];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn two_centered_lines_do_not_form_a_run() {
+        // A title and its subtitle: below the minimum run length, so
+        // the ordinary geometric rules decide — and they merge here.
+        let lines = vec![
+            line("Title", 100, 0, 200, 30),
+            line("Subtitle", 125, 38, 150, 24),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "Title Subtitle");
+    }
+
+    #[test]
+    fn centered_run_of_three_splits_per_line() {
+        // The judgment call, encoded: a centered three-line poem is
+        // split per line like a menu. Each line keeps its own
+        // position; the pairwise rules alone would merge these
+        // (every consecutive left shift is within one line height,
+        // the wander accumulates gradually).
+        let lines = vec![
+            line("short verse", 250, 0, 100, 25),
+            line("a longer verse line", 230, 35, 140, 25),
+            line("the longest verse of all", 210, 70, 180, 25),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].text, "short verse");
+        assert_eq!(blocks[1].text, "a longer verse line");
+        assert_eq!(blocks[2].text, "the longest verse of all");
+    }
+
+    #[test]
+    fn centered_lines_with_similar_widths_stay_merged() {
+        // Centers coincide but the left edges barely wander (widths
+        // are near-equal): not a run, and the geometric rules merge.
+        let lines = vec![
+            line("first centered line", 100, 0, 200, 20),
+            line("second centered one", 110, 30, 180, 20),
+            line("third centered line", 105, 60, 190, 20),
+        ];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn centered_lines_with_irregular_pitch_stay_merged() {
+        // The pitch rhythm breaks (30 then 62), so no run forms even
+        // though the centers coincide and the edges wander.
+        let lines = vec![
+            line("one", 250, 0, 100, 35),
+            line("two two", 235, 30, 130, 35),
+            line("three three three", 215, 92, 170, 35),
+        ];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn first_line_indented_paragraph_stays_merged() {
+        // One indented first line: the center moves by half the
+        // indent and the right edge stays put — not a centered run.
+        let lines = vec![
+            line("indented first line", 20, 0, 380, 20),
+            line("body of the paragraph", 0, 28, 400, 20),
+            line("more body text here", 0, 56, 400, 20),
+        ];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn hanging_indent_lines_stay_merged() {
+        let lines = vec![
+            line("bullet heading", 0, 0, 400, 20),
+            line("wrapped continuation", 20, 28, 380, 20),
+            line("another continuation", 20, 56, 375, 20),
+        ];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn right_aligned_lines_stay_merged() {
+        // Right edges coincide: no right wander, whatever the
+        // centers do.
+        let lines = vec![
+            line("short", 200, 0, 200, 20),
+            line("a longer line", 180, 28, 220, 20),
+            line("a longer line", 180, 56, 220, 20),
+        ];
+        assert_eq!(group_lines(&lines).len(), 1);
+    }
+
+    #[test]
+    fn same_center_paragraph_above_menu_stays_whole() {
+        // A full-width paragraph whose center coincides with the
+        // menu below it: the paragraph's equal boxes stop the run
+        // growth, and the run may not start on its last line either.
+        let lines = vec![
+            line("para one", 100, 0, 400, 20),
+            line("para two", 100, 26, 400, 20),
+            line("para three", 100, 52, 400, 20),
+            line("Play", 250, 90, 100, 20),
+            line("Settings", 200, 128, 200, 20),
+            line("Quit", 260, 166, 80, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].text, "para one para two para three");
+        assert_eq!(blocks[1].text, "Play");
+        assert_eq!(blocks[2].text, "Settings");
+        assert_eq!(blocks[3].text, "Quit");
+    }
+
+    #[test]
+    fn drifting_pitch_tail_is_trimmed_not_the_whole_run() {
+        // Pitches 50, 50, then a spacing element drifting away
+        // (74, 110, 164 — each within [2/3, 3/2] of the previous,
+        // but not of the median). The valid menu in front is kept;
+        // only the drifting tail is trimmed off the run.
+        let lines = vec![
+            line("New Game", 200, 0, 200, 30),
+            line("Continue", 180, 50, 240, 30),
+            line("Options", 230, 100, 140, 30),
+            line("drift one", 200, 174, 200, 30),
+            line("drift two", 190, 284, 220, 30),
+            line("drift three", 210, 448, 180, 30),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks[0].text, "New Game");
+        assert_eq!(blocks[1].text, "Continue");
+        assert_eq!(blocks[2].text, "Options");
+        assert_eq!(blocks.len(), 6);
+    }
+
+    #[test]
+    fn menu_run_survives_a_close_center_line_before_it() {
+        // A preceding element whose center is 9px off the menu's:
+        // too far for the tightened center spread, so the run starts
+        // at the menu itself and all four items are caught.
+        let lines = vec![
+            line("some header element", 109, 0, 400, 20),
+            line("Play", 250, 28, 100, 20),
+            line("Settings", 200, 56, 200, 20),
+            line("Credits", 247, 84, 101, 20),
+            line("Quit Game", 240, 112, 120, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[1].text, "Play");
+        assert_eq!(blocks[4].text, "Quit Game");
+    }
+
+    #[test]
+    fn same_center_paragraph_below_menu_stays_whole() {
+        // The mirror of the above-menu case: growth overshoots into
+        // the paragraph's first lines, and the tail trims hand them
+        // back.
+        let lines = vec![
+            line("Play", 250, 0, 100, 20),
+            line("Settings", 200, 38, 200, 20),
+            line("Quit", 260, 76, 80, 20),
+            line("para one", 100, 114, 400, 20),
+            line("para two", 100, 140, 400, 20),
+            line("para three", 100, 166, 400, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].text, "Play");
+        assert_eq!(blocks[1].text, "Settings");
+        assert_eq!(blocks[2].text, "Quit");
+        assert_eq!(blocks[3].text, "para one para two para three");
+    }
+
+    #[test]
+    fn menu_with_identical_first_pair_still_splits() {
+        // Two adjacent items with the same box (a "New Game" /
+        // "Continue" pair drawn at the same width): the head trim
+        // sacrifices only the outer line, the rest of the run is
+        // still marked, and the trimmed line is fenced into its own
+        // block.
+        let lines = vec![
+            line("New Game", 210, 0, 180, 30),
+            line("Continue", 210, 45, 180, 30),
+            line("Options", 225, 90, 150, 30),
+            line("Quit", 250, 135, 100, 30),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].text, "New Game");
+        assert_eq!(blocks[1].text, "Continue");
+        assert_eq!(blocks[2].text, "Options");
+        assert_eq!(blocks[3].text, "Quit");
+    }
+
+    #[test]
+    fn head_pitch_drift_trims_the_head_not_the_menu() {
+        // Pitches 72, 50, then the menu's steady 34s: the median
+        // check drops the deviating HEAD pitch (not the tail), so
+        // the whole menu survives.
+        let lines = vec![
+            line("h0", 200, 0, 200, 25),
+            line("h1", 180, 72, 240, 25),
+            line("m0", 230, 122, 140, 25),
+            line("m1", 200, 156, 200, 25),
+            line("m2", 210, 190, 180, 25),
+            line("m3", 220, 224, 160, 25),
+            line("m4", 230, 258, 140, 25),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 7);
+        assert_eq!(blocks[0].text, "h0");
+        assert_eq!(blocks[1].text, "h1");
+        assert_eq!(blocks[6].text, "m4");
+    }
+
+    #[test]
+    fn header_within_center_tolerance_is_trimmed_as_outlier() {
+        // A header whose center is 4.5px off the menu's (within the
+        // growth tolerance) dominates the center spread; dropping it
+        // halves the spread to zero, so it is trimmed and the scan
+        // then finds the whole menu.
+        let lines = vec![
+            line("header", 104, 0, 401, 20),
+            line("Play", 250, 28, 100, 20),
+            line("Settings", 200, 56, 200, 20),
+            line("Credits", 249, 84, 100, 20),
+            line("Quit Game", 240, 112, 120, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0].text, "header");
+        assert_eq!(blocks[1].text, "Play");
+        assert_eq!(blocks[4].text, "Quit Game");
+    }
+
+    #[test]
+    fn centered_run_is_fenced_off_from_surrounding_paragraph() {
+        let lines = vec![
+            line("paragraph line before", 0, 0, 400, 20),
+            line("short verse", 250, 30, 100, 20),
+            line("a longer verse line", 230, 65, 140, 20),
+            line("the longest verse of all", 210, 100, 180, 20),
+            line("paragraph line after", 0, 130, 400, 20),
+        ];
+        let blocks = group_lines(&lines);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0].text, "paragraph line before");
+        assert_eq!(blocks[1].text, "short verse");
+        assert_eq!(blocks[3].text, "the longest verse of all");
+        assert_eq!(blocks[4].text, "paragraph line after");
     }
 
     // ---------- background & text color ----------
