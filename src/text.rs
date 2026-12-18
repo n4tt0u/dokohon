@@ -1,9 +1,5 @@
 pub fn cleanup_ocr_text(raw: &str) -> String {
-    raw.lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether an OCR block's text is meaningful English worth
@@ -91,12 +87,12 @@ fn token_is_word(token: &str) -> bool {
 /// same string. Case-insensitive: OCR's case for a small label is
 /// not reliable enough to stake the decision on.
 fn is_roman_numeral(run: &str) -> bool {
-    let upper: String = run.chars().map(|c| c.to_ascii_uppercase()).collect();
+    let upper = run.to_ascii_uppercase();
     if upper.is_empty() || !upper.chars().all(|c| "IVX".contains(c)) {
         return false;
     }
     match roman_value(&upper) {
-        Some(value) if value > 0 => to_roman(value) == upper,
+        Some(value) if (1..40).contains(&value) => to_roman(value) == upper,
         _ => false,
     }
 }
@@ -106,10 +102,6 @@ fn roman_digit(c: char) -> Option<i32> {
         'I' => Some(1),
         'V' => Some(5),
         'X' => Some(10),
-        'L' => Some(50),
-        'C' => Some(100),
-        'D' => Some(500),
-        'M' => Some(1000),
         _ => None,
     }
 }
@@ -128,21 +120,7 @@ fn roman_value(s: &str) -> Option<i32> {
 }
 
 fn to_roman(mut value: i32) -> String {
-    const TABLE: &[(i32, &str)] = &[
-        (1000, "M"),
-        (900, "CM"),
-        (500, "D"),
-        (400, "CD"),
-        (100, "C"),
-        (90, "XC"),
-        (50, "L"),
-        (40, "XL"),
-        (10, "X"),
-        (9, "IX"),
-        (5, "V"),
-        (4, "IV"),
-        (1, "I"),
-    ];
+    const TABLE: &[(i32, &str)] = &[(10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")];
     let mut out = String::new();
     for &(v, s) in TABLE {
         while value >= v {

@@ -284,14 +284,7 @@ fn make_block(lines: &[&OcrLine]) -> Block {
         .collect::<Vec<_>>()
         .join(" ");
     let mut heights: Vec<i32> = lines.iter().map(|l| l.h).collect();
-    heights.sort_unstable();
-    let n = heights.len();
-    let line_height = if n % 2 == 1 {
-        heights[n / 2]
-    } else {
-        // True median for an even count: the two middle values averaged.
-        (heights[n / 2 - 1] + heights[n / 2]) / 2
-    };
+    let line_height = median_px(&mut heights);
     Block {
         x: left,
         y: top,
@@ -478,39 +471,38 @@ fn word_looks_like_icon(
     if sat_ink >= 30 && arc >= 6 {
         return true;
     }
-    if let Some((ring, share)) =
+    let Some((ring, share)) =
         ring_mode_color(pixels, img_w, img_h, word.x, word.y, word.w, word.h, 3)
+    else {
+        return false;
+    };
+    if !(share >= 0.85
+        && color_dist_sq(ring, line_bg) >= INK_DISTANCE_SQ
+        && contrast_ratio(ring, line_bg) < MIN_CONTRAST)
     {
-        if share >= 0.85
-            && color_dist_sq(ring, line_bg) >= INK_DISTANCE_SQ
-            && contrast_ratio(ring, line_bg) < MIN_CONTRAST
-        {
-            // The surface must be a surface, not a chip: a real
-            // one-character token can sit on a small local
-            // highlight (an inline-code chip, a keytop) whose fill
-            // passes every test above, while a button disc extends
-            // well past the word in every direction. Probe the
-            // frame beyond the inner ring — if the same color does
-            // not dominate there too, the "surface" is chip-sized
-            // and the word keeps its text.
-            let outer = ring_mode_color(
-                pixels,
-                img_w,
-                img_h,
-                word.x - 3,
-                word.y - 3,
-                word.w + 6,
-                word.h + 6,
-                (word.h / 2).max(4),
-            );
-            if let Some((outer_color, outer_share)) = outer {
-                if outer_share >= 0.70 && color_dist_sq(outer_color, ring) < INK_DISTANCE_SQ {
-                    return true;
-                }
-            }
-        }
+        return false;
     }
-    false
+    // The surface must be a surface, not a chip: a real
+    // one-character token can sit on a small local
+    // highlight (an inline-code chip, a keytop) whose fill
+    // passes every test above, while a button disc extends
+    // well past the word in every direction. Probe the
+    // frame beyond the inner ring — if the same color does
+    // not dominate there too, the "surface" is chip-sized
+    // and the word keeps its text.
+    let Some((outer_color, outer_share)) = ring_mode_color(
+        pixels,
+        img_w,
+        img_h,
+        word.x - 3,
+        word.y - 3,
+        word.w + 6,
+        word.h + 6,
+        (word.h / 2).max(4),
+    ) else {
+        return false;
+    };
+    outer_share >= 0.70 && color_dist_sq(outer_color, ring) < INK_DISTANCE_SQ
 }
 
 /// Remove OCR "words" that are actually icons from every line,
@@ -751,33 +743,24 @@ fn analyze(pixels: &[u8], img_w: i32, img_h: i32, block: &Block, cover: &Block) 
 
     // --- background: sample the band just OUTSIDE the cover (the
     // inside is full of glyph pixels and would poison the vote) ---
-    let (ox0, oy0) = ((x0 - BAND_PX).max(0), (y0 - BAND_PX).max(0));
-    let (ox1, oy1) = ((x1 + BAND_PX).min(img_w), (y1 + BAND_PX).min(img_h));
-    let mut band: Vec<[u8; 3]> = Vec::new();
-    for y in oy0..oy1 {
-        for x in ox0..ox1 {
-            if x >= x0 && x < x1 && y >= y0 && y < y1 {
-                continue;
-            }
-            band.push(px_rgb(pixels, img_w, x, y));
-        }
-    }
-    if band.is_empty() {
-        // The cover covers (nearly) the whole image: fall back to the
-        // 1-px ring just inside the cover's border.
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1 {
-                    band.push(px_rgb(pixels, img_w, x, y));
+    let band_mode = ring_mode_color(pixels, img_w, img_h, x0, y0, x1 - x0, y1 - y0, BAND_PX)
+        .or_else(|| {
+            // The cover covers (nearly) the whole image: fall back to the
+            // 1-px ring just inside the cover's border.
+            let mut inner: Vec<[u8; 3]> = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1 {
+                        inner.push(px_rgb(pixels, img_w, x, y));
+                    }
                 }
             }
-        }
-    }
+            let total = inner.len() as f64;
+            mode_color(&inner).map(|(color, count)| (color, count as f64 / total))
+        });
 
-    let (bg, bg_rep) = match mode_color(&band) {
-        Some((mode_avg, mode_count)) if (mode_count as f64) / (band.len() as f64) >= FLAT_SHARE => {
-            (BgFill::Flat(mode_avg), mode_avg)
-        }
+    let (bg, bg_rep) = match band_mode {
+        Some((mode_avg, share)) if share >= FLAT_SHARE => (BgFill::Flat(mode_avg), mode_avg),
         _ => {
             // Non-flat: reconstruct the interior by bilinear
             // interpolation from the samples just outside each edge.
@@ -794,48 +777,36 @@ fn analyze(pixels: &[u8], img_w: i32, img_h: i32, block: &Block, cover: &Block) 
             let median_line = |values: [[u8; 3]; EDGE_SAMPLE_LINES as usize]| -> [u8; 3] {
                 let mut out = [0u8; 3];
                 for (c, slot) in out.iter_mut().enumerate() {
-                    let mut channel: Vec<u8> = values.iter().map(|v| v[c]).collect();
+                    let mut channel = [0u8; EDGE_SAMPLE_LINES as usize];
+                    for (dst, v) in channel.iter_mut().zip(&values) {
+                        *dst = v[c];
+                    }
                     channel.sort_unstable();
                     *slot = channel[channel.len() / 2];
                 }
                 out
             };
-            let tops: Vec<[u8; 3]> = (0..cover.w)
-                .map(|px| {
-                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
-                    for (i, slot) in v.iter_mut().enumerate() {
-                        *slot = sample(cover.x + px, cover.y - EDGE_SAMPLE_LINES + i as i32);
-                    }
-                    median_line(v)
-                })
-                .collect();
-            let bottoms: Vec<[u8; 3]> = (0..cover.w)
-                .map(|px| {
-                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
-                    for (i, slot) in v.iter_mut().enumerate() {
-                        *slot = sample(cover.x + px, cover.y + cover.h + i as i32);
-                    }
-                    median_line(v)
-                })
-                .collect();
-            let lefts: Vec<[u8; 3]> = (0..cover.h)
-                .map(|py| {
-                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
-                    for (i, slot) in v.iter_mut().enumerate() {
-                        *slot = sample(cover.x - EDGE_SAMPLE_LINES + i as i32, cover.y + py);
-                    }
-                    median_line(v)
-                })
-                .collect();
-            let rights: Vec<[u8; 3]> = (0..cover.h)
-                .map(|py| {
-                    let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
-                    for (i, slot) in v.iter_mut().enumerate() {
-                        *slot = sample(cover.x + cover.w + i as i32, cover.y + py);
-                    }
-                    median_line(v)
-                })
-                .collect();
+            let sample_edge =
+                |len: i32, base_x: i32, base_y: i32, horizontal: bool| -> Vec<[u8; 3]> {
+                    (0..len)
+                        .map(|p| {
+                            let mut v = [[0u8; 3]; EDGE_SAMPLE_LINES as usize];
+                            for (i, slot) in v.iter_mut().enumerate() {
+                                let (x, y) = if horizontal {
+                                    (base_x + p, base_y + i as i32)
+                                } else {
+                                    (base_x + i as i32, base_y + p)
+                                };
+                                *slot = sample(x, y);
+                            }
+                            median_line(v)
+                        })
+                        .collect()
+                };
+            let tops = sample_edge(cover.w, cover.x, cover.y - EDGE_SAMPLE_LINES, true);
+            let bottoms = sample_edge(cover.w, cover.x, cover.y + cover.h, true);
+            let lefts = sample_edge(cover.h, cover.x - EDGE_SAMPLE_LINES, cover.y, false);
+            let rights = sample_edge(cover.h, cover.x + cover.w, cover.y, false);
             for py in 0..cover.h {
                 for px in 0..cover.w {
                     let top = tops[px as usize];
@@ -866,19 +837,9 @@ fn analyze(pixels: &[u8], img_w: i32, img_h: i32, block: &Block, cover: &Block) 
                     fill[base + 3] = 255;
                 }
             }
-            let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
-            for chunk in fill.chunks_exact(4) {
-                sb += chunk[0] as u64;
-                sg += chunk[1] as u64;
-                sr += chunk[2] as u64;
-            }
-            let n = (cover.w * cover.h) as u64;
-            let avg = [
-                ((sr + n / 2) / n) as u8,
-                ((sg + n / 2) / n) as u8,
-                ((sb + n / 2) / n) as u8,
-            ];
-            (BgFill::Gradient(fill), avg)
+            let bg = BgFill::Gradient(fill);
+            let avg = bg_average(&bg);
+            (bg, avg)
         }
     };
 
@@ -983,48 +944,37 @@ fn flat_fill_mask(mask: &[bool], w: i32, h: i32, line_height: i32) -> Vec<bool> 
         return excluded;
     }
     let area_bound = (line_height as i64) * (line_height as i64);
-    let mut label = vec![-1i32; cells];
+    let mut visited = vec![false; cells];
     for start in 0..cells {
-        if !mask[start] || label[start] >= 0 {
+        if !mask[start] || visited[start] {
             continue;
         }
-        let id = start as i32;
         let mut stack = vec![start];
-        label[start] = id;
+        visited[start] = true;
         let mut members: Vec<usize> = Vec::new();
+        let mut boundary = 0usize;
         while let Some(idx) = stack.pop() {
             members.push(idx);
             let (xx, yy) = ((idx % (w as usize)) as i32, (idx / (w as usize)) as i32);
+            let mut on_boundary = false;
             for (nx, ny) in [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)] {
                 if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    on_boundary = true;
                     continue;
                 }
                 let nidx = (ny as usize) * (w as usize) + nx as usize;
-                if mask[nidx] && label[nidx] < 0 {
-                    label[nidx] = id;
+                if !mask[nidx] {
+                    on_boundary = true;
+                } else if !visited[nidx] {
+                    visited[nidx] = true;
                     stack.push(nidx);
                 }
             }
+            if on_boundary {
+                boundary += 1;
+            }
         }
-        if (members.len() as i64) <= area_bound {
-            continue;
-        }
-        let boundary = members
-            .iter()
-            .filter(|&&idx| {
-                let (xx, yy) = ((idx % (w as usize)) as i32, (idx / (w as usize)) as i32);
-                [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)]
-                    .iter()
-                    .any(|&(nx, ny)| {
-                        nx < 0
-                            || ny < 0
-                            || nx >= w
-                            || ny >= h
-                            || label[(ny as usize) * (w as usize) + nx as usize] != id
-                    })
-            })
-            .count();
-        if boundary * 5 < members.len() {
+        if (members.len() as i64) > area_bound && boundary * 5 < members.len() {
             for idx in members {
                 excluded[idx] = true;
             }
@@ -1312,12 +1262,14 @@ pub fn plan_list_unification(
     }
     // A row is a single-line block: its height is one line height,
     // with slack for the union rect of a line's word boxes.
-    let is_row: Vec<bool> = blocks
+    let mut by_x: Vec<usize> = blocks
         .iter()
-        .map(|b| b.line_height > 0 && b.h > 0 && b.h * 2 <= b.line_height * 3)
+        .enumerate()
+        .filter_map(|(i, b)| {
+            (b.line_height > 0 && b.h > 0 && b.h * 2 <= b.line_height * 3).then_some(i)
+        })
         .collect();
-    let row_idx: Vec<usize> = (0..blocks.len()).filter(|&i| is_row[i]).collect();
-    if row_idx.len() < LIST_MIN_ROWS {
+    if by_x.len() < LIST_MIN_ROWS {
         return None;
     }
 
@@ -1329,7 +1281,6 @@ pub fn plan_list_unification(
     // both panes, and panes whose rows share heights fail the
     // rhythm check in `plan_for_cluster`, so the bridge alone
     // never produces a plan.
-    let mut by_x = row_idx;
     by_x.sort_by_key(|&i| blocks[i].x);
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
@@ -1398,7 +1349,7 @@ fn plan_for_cluster(
     // uniform.
     let mut by_y = coherent.clone();
     by_y.sort_by_key(|&i| blocks[i].y);
-    let pitches: Vec<i32> = by_y
+    let mut pitches: Vec<i32> = by_y
         .windows(2)
         .map(|w| blocks[w[1]].y - blocks[w[0]].y)
         .collect();
@@ -1408,8 +1359,7 @@ fn plan_for_cluster(
     {
         return None;
     }
-    let mut sorted_pitches = pitches.clone();
-    let median_pitch = median_px(&mut sorted_pitches);
+    let median_pitch = median_px(&mut pitches);
     if median_pitch <= 0 {
         return None;
     }
@@ -1960,8 +1910,7 @@ struct InkCluster {
     ink: usize,
     top_share: f64,
     sat_ink: usize,
-    hue_arc: i32,
-    /// Per-sector saturated-ink counts behind `sat_ink`/`hue_arc`.
+    /// Per-sector saturated-ink counts behind `sat_ink`.
     sectors: [usize; 12],
     /// Saturated ink and hue arc re-measured with the ink that
     /// continues the cluster into the vertical scan margin (see
@@ -2128,31 +2077,25 @@ pub fn non_word_ink_clusters(
                 sectors[sec] += 1;
                 sat_ink += 1;
             }
-            let on_boundary = [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)]
-                .iter()
-                .any(|&(nx, ny)| {
-                    nx < 0
-                        || ny < 0
-                        || nx >= sw as i32
-                        || ny >= sh as i32
-                        || !mask[(ny as usize) * sw + nx as usize]
-                });
-            if on_boundary {
-                boundary += 1;
-            }
+            let mut on_boundary = false;
             for (nx, ny) in [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)] {
                 if nx < 0 || ny < 0 || nx >= sw as i32 || ny >= sh as i32 {
+                    on_boundary = true;
                     continue;
                 }
                 let nidx = (ny as usize) * sw + nx as usize;
-                if mask[nidx] && label[nidx] < 0 {
+                if !mask[nidx] {
+                    on_boundary = true;
+                } else if label[nidx] < 0 {
                     label[nidx] = id;
                     stack.push(nidx);
                 }
             }
+            if on_boundary {
+                boundary += 1;
+            }
         }
         let top = *buckets.values().max().unwrap_or(&0) as f64;
-        let hue_arc = hue_cover_arc(&sectors, sat_ink);
         clusters.push(InkCluster {
             x: x0,
             y: y0,
@@ -2161,10 +2104,9 @@ pub fn non_word_ink_clusters(
             ink,
             top_share: if ink > 0 { top / ink as f64 } else { 0.0 },
             sat_ink,
-            hue_arc,
             sectors,
             sat_ink_full: sat_ink,
-            hue_arc_full: hue_arc,
+            hue_arc_full: hue_cover_arc(&sectors, sat_ink),
             boundary,
         });
     }
@@ -2558,14 +2500,7 @@ mod tests {
     }
 
     fn block(x: i32, y: i32, w: i32, h: i32) -> Block {
-        Block {
-            x,
-            y,
-            w,
-            h,
-            text: String::new(),
-            line_height: h,
-        }
+        block_lh(x, y, w, h, h)
     }
 
     /// Build a BGRA buffer from a per-pixel RGB function.
@@ -4879,21 +4814,6 @@ mod tests {
 
     // ---------- icon-gap block split ----------
 
-    fn line_of(text: &str, words: Vec<crate::ocr::OcrWord>) -> OcrLine {
-        let left = words.iter().map(|w| w.x).min().unwrap_or(0);
-        let top = words.iter().map(|w| w.y).min().unwrap_or(0);
-        let right = words.iter().map(|w| w.x + w.w).max().unwrap_or(0);
-        let bottom = words.iter().map(|w| w.y + w.h).max().unwrap_or(0);
-        OcrLine {
-            text: text.to_string(),
-            x: left,
-            y: top,
-            w: right - left,
-            h: bottom - top,
-            words,
-        }
-    }
-
     #[test]
     fn block_splits_at_a_bell_in_a_clean_word_gap() {
         // "main [bell] Full access": the bell is a strip in a
@@ -4911,7 +4831,7 @@ mod tests {
             word("Full", 140, 20, 36, 20),
             word("access", 182, 20, 50, 20),
         ];
-        let line = line_of("main Full access", words);
+        let line = line_with_words(words);
         let block = Block {
             x: 50,
             y: 20,
@@ -4953,7 +4873,7 @@ mod tests {
             word("x", 108, 24, 20, 10),
             word("Full", 150, 20, 36, 20),
         ];
-        let line = line_of("main x Full", words);
+        let line = line_with_words(words);
         let block = Block {
             x: 40,
             y: 20,
@@ -4983,12 +4903,12 @@ mod tests {
             word("Full", 140, 20, 36, 20),
             word("access", 182, 20, 50, 20),
         ];
-        let line1 = line_of("main Full access", words1);
+        let line1 = line_with_words(words1);
         let words2 = vec![
             word("second", 50, 48, 60, 20),
             word("line", 116, 48, 40, 20),
         ];
-        let line2 = line_of("second line", words2);
+        let line2 = line_with_words(words2);
         let block = Block {
             x: 50,
             y: 20,
@@ -5014,7 +4934,7 @@ mod tests {
             }
         });
         let words = vec![word("main", 50, 20, 40, 20), word("Full", 140, 20, 36, 20)];
-        let mut line = line_of("main Full", words);
+        let mut line = line_with_words(words);
         line.w = 200;
         let block = Block {
             x: 50,

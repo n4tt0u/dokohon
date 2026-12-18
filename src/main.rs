@@ -25,13 +25,13 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetDIBits, GetStockObject, GetTextExtentExPointW, InvalidateRect, Rectangle,
-    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetBrushOrgEx, SetDIBits,
-    SetStretchBltMode, SetTextColor, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_SINGLELINE, DT_TOP,
-    DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HOLLOW_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    FillRect, GetDC, GetStockObject, GetTextExtentExPointW, InvalidateRect, Rectangle, ReleaseDC,
+    ScreenToClient, SelectObject, SetBkMode, SetBrushOrgEx, SetDIBits, SetStretchBltMode,
+    SetTextColor, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_SINGLELINE, DT_TOP, DT_WORDBREAK, FF_DONTCARE,
+    FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HOLLOW_BRUSH, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{
@@ -287,7 +287,6 @@ impl Interaction {
 
 struct TransState {
     text: String,
-    done: bool,
     error: Option<String>,
     generation: u64,
 }
@@ -326,7 +325,6 @@ struct BlockState {
     bg_color: COLORREF,
     text_color: COLORREF,
     text: String,
-    done: bool,
     failed: bool,
     /// Screen-coordinate rectangles inside this block's span whose
     /// original pixels are icons, not text (a slashed bell between
@@ -531,24 +529,7 @@ fn text_padding() -> i32 {
 fn font() -> HFONT {
     let mut ptr = FONT.load(Ordering::Relaxed);
     if ptr.is_null() {
-        let created = unsafe {
-            CreateFontW(
-                -ui_px(16),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
-                DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
-                w!("BIZ UDPGothic"),
-            )
-        };
+        let created = unsafe { font_for(ui_px(16)) };
         ptr = created.0;
         FONT.store(ptr, Ordering::Relaxed);
     }
@@ -710,24 +691,22 @@ fn handle_hotkey() {
     }
 }
 
-unsafe fn hide_selection_overlay() {
-    let Some(raw) = with(|s| s.selection_hwnd) else {
-        return;
-    };
-    let overlay = HWND(raw as *mut c_void);
-    if !overlay.is_invalid() {
-        let _ = ShowWindow(overlay, SW_HIDE);
-    }
-}
-
-unsafe fn hide_result_window() {
-    let Some(raw) = with(|s| s.result_hwnd) else {
+unsafe fn hide_hwnd(raw: Option<isize>) {
+    let Some(raw) = raw else {
         return;
     };
     let hwnd = HWND(raw as *mut c_void);
     if !hwnd.is_invalid() {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+unsafe fn hide_selection_overlay() {
+    hide_hwnd(with(|s| s.selection_hwnd));
+}
+
+unsafe fn hide_result_window() {
+    hide_hwnd(with(|s| s.result_hwnd));
 }
 
 unsafe fn show_selection_overlay() {
@@ -760,6 +739,21 @@ unsafe fn show_selection_overlay() {
     }
 }
 
+fn top_down_bgra_bitmap_info(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: 40,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Create the overlay surface for a `w` x `h` virtual screen, or
 /// recreate it when the size changed. On failure the previous surface
 /// (if any) is kept and false is returned.
@@ -773,18 +767,7 @@ unsafe fn ensure_selection_surface(w: i32, h: i32) -> bool {
         log("selection surface DC creation failed");
         return false;
     }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: 40,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let info = top_down_bgra_bitmap_info(w, h);
     let mut bits: *mut c_void = std::ptr::null_mut();
     let bitmap = match CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
     {
@@ -1001,24 +984,17 @@ fn next_block_top(rects: &[Rect], i: usize) -> Option<i32> {
         .min()
 }
 
-/// Average RGB of a BGRA pixel buffer (used as the fallback fill color
-/// for gradient blocks whose bitmap could not be created).
-fn average_bgra_rgb(pixels: &[u8]) -> [u8; 3] {
-    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-    for chunk in pixels.chunks_exact(4) {
-        b += chunk[0] as u64;
-        g += chunk[1] as u64;
-        r += chunk[2] as u64;
-        n += 1;
-    }
-    if n == 0 {
-        return [0, 0, 0];
-    }
-    [
-        ((r + n / 2) / n) as u8,
-        ((g + n / 2) / n) as u8,
-        ((b + n / 2) / n) as u8,
-    ]
+/// Convert a `BgFill` into the GDI resources a `BlockState` keeps:
+/// an HBITMAP (0 for flat fills or on creation failure) and the flat
+/// or fallback RGB color.
+fn bg_fill_resources(bg: &BgFill, w: i32, h: i32) -> (isize, COLORREF) {
+    let avg = appearance::bg_average(bg);
+    let bg_color = rgb(avg[0], avg[1], avg[2]);
+    let bg_bitmap = match bg {
+        BgFill::Flat(_) => 0,
+        BgFill::Gradient(fill) => unsafe { create_gradient_bitmap(fill, w, h) }.unwrap_or(0),
+    };
+    (bg_bitmap, bg_color)
 }
 
 fn capture_and_translate(rect: Rect) {
@@ -1043,14 +1019,13 @@ fn capture_and_translate(rect: Rect) {
     };
     // Retain the pixels for the fit rule: sideways expansion needs to
     // re-derive a background for a cover wider than the setup one.
-    with(|s| {
-        s.capture = Some(Arc::new(RetainedCapture {
-            pixels: captured.pixels.clone(),
-            width: captured.width,
-            height: captured.height,
-            origin: rect,
-        }))
+    let retained = Arc::new(RetainedCapture {
+        pixels: captured.pixels,
+        width: captured.width,
+        height: captured.height,
+        origin: rect,
     });
+    with(|s| s.capture = Some(retained.clone()));
     let lines = match ocr::recognize_lines_en(&captured.bmp) {
         Ok(lines) => lines,
         Err(e) => {
@@ -1065,7 +1040,7 @@ fn capture_and_translate(rect: Rect) {
     // line's text-color vote. Drop the words the pixel evidence
     // convicts before any geometry is derived from them.
     let (lines, dropped_icon_words) =
-        appearance::drop_icon_words(&captured.pixels, captured.width, captured.height, lines);
+        appearance::drop_icon_words(&retained.pixels, retained.width, retained.height, lines);
     // Capture and OCR ran synchronously on this thread: a hotkey press
     // made during them is still queued and would be delivered as soon
     // as the message loop resumes — toggling off the translation that
@@ -1085,9 +1060,9 @@ fn capture_and_translate(rect: Rect) {
     // consecutive lines change ink color materially, so each run
     // votes its own color.
     let blocks = appearance::split_blocks_by_line_color(
-        &captured.pixels,
-        captured.width,
-        captured.height,
+        &retained.pixels,
+        retained.width,
+        retained.height,
         &lines,
         blocks,
     );
@@ -1099,12 +1074,18 @@ fn capture_and_translate(rect: Rect) {
     // reflows across its position). Blocks without such a gap pass
     // through unchanged.
     let blocks = appearance::split_blocks_at_icon_gaps(
-        &captured.pixels,
-        captured.width,
-        captured.height,
+        &retained.pixels,
+        retained.width,
+        retained.height,
         &lines,
         blocks,
     );
+    let to_screen = |x: i32, y: i32, w: i32, h: i32| Rect {
+        x: rect.x + x,
+        y: rect.y + y,
+        w,
+        h,
+    };
     // Content filter: not every OCR block is text worth translating.
     // Digit/symbol-only chunks (resource counters, "58/100"),
     // roman-numeral tier labels and blocks that already contain
@@ -1115,27 +1096,17 @@ fn capture_and_translate(rect: Rect) {
     // pixels are original screen content that must stay visible, so
     // no neighbour's repaint or growth may cover them either.
     let all_blocks = blocks;
-    let keep: Vec<bool> = all_blocks
-        .iter()
-        .map(|b| text::is_translatable_text(&b.text))
-        .collect();
-    let kept_indices: Vec<usize> = keep
-        .iter()
-        .enumerate()
-        .filter(|(_, k)| **k)
-        .map(|(i, _)| i)
-        .collect();
-    let mut skipped_rects: Vec<Rect> = all_blocks
-        .iter()
-        .zip(&keep)
-        .filter(|(_, k)| !**k)
-        .map(|(b, _)| Rect {
-            x: rect.x + b.x,
-            y: rect.y + b.y,
-            w: b.w,
-            h: b.h,
-        })
-        .collect();
+    let mut kept_indices: Vec<usize> = Vec::new();
+    let mut skipped_rects: Vec<Rect> = Vec::new();
+    let mut blocks: Vec<appearance::Block> = Vec::new();
+    for (i, b) in all_blocks.iter().enumerate() {
+        if text::is_translatable_text(&b.text) {
+            kept_indices.push(i);
+            blocks.push(b.clone());
+        } else {
+            skipped_rects.push(to_screen(b.x, b.y, b.w, b.h));
+        }
+    }
     if !skipped_rects.is_empty() {
         log(&format!(
             "skipped {} block(s) that are not translatable text",
@@ -1151,17 +1122,12 @@ fn capture_and_translate(rect: Rect) {
             "dropped {} icon word(s) at OCR intake; keeping their pixels uncovered",
             dropped_icon_words.len()
         ));
-        skipped_rects.extend(dropped_icon_words.iter().map(|w| Rect {
-            x: rect.x + w.x,
-            y: rect.y + w.y,
-            w: w.w,
-            h: w.h,
-        }));
+        skipped_rects.extend(
+            dropped_icon_words
+                .iter()
+                .map(|w| to_screen(w.x, w.y, w.w, w.h)),
+        );
     }
-    let blocks: Vec<appearance::Block> = kept_indices
-        .iter()
-        .map(|&i| all_blocks[i].clone())
-        .collect();
     if blocks.is_empty() {
         log("no translatable text found in the selection");
         return show_message("テキストが見つかりませんでした".to_string());
@@ -1214,8 +1180,8 @@ fn capture_and_translate(rect: Rect) {
             block,
             prev_bottom,
             next_top,
-            captured.width,
-            captured.height,
+            retained.width,
+            retained.height,
         );
         // Icons sharing this block's row band: ink no word owns.
         // Clusters inside the span become preserved strips (the
@@ -1226,16 +1192,16 @@ fn capture_and_translate(rect: Rect) {
         // background is sampled from the unextended cover for this;
         // the appearance vote below re-samples on the final cover.
         let pre = appearance::analyze_cover(
-            &captured.pixels,
-            captured.width,
-            captured.height,
+            &retained.pixels,
+            retained.width,
+            retained.height,
             block,
             &cover,
         );
         let (strips, obstacles) = appearance::non_word_ink_clusters(
-            &captured.pixels,
-            captured.width,
-            captured.height,
+            &retained.pixels,
+            retained.width,
+            retained.height,
             block,
             &pre.bg,
             &cover,
@@ -1245,19 +1211,9 @@ fn capture_and_translate(rect: Rect) {
         );
         let preserve: Vec<Rect> = strips
             .iter()
-            .map(|s| Rect {
-                x: rect.x + s.x,
-                y: rect.y + s.y,
-                w: s.w,
-                h: s.h,
-            })
+            .map(|s| to_screen(s.x, s.y, s.w, s.h))
             .collect();
-        icon_obstacles.extend(obstacles.iter().map(|o| Rect {
-            x: rect.x + o.x,
-            y: rect.y + o.y,
-            w: o.w,
-            h: o.h,
-        }));
+        icon_obstacles.extend(obstacles.iter().map(|o| to_screen(o.x, o.y, o.w, o.h)));
         // Sideways: glyphs the OCR word rectangles lost entirely
         // (measured on synthetic diacritics: whole trailing words
         // without rectangles) can stick out past the block's sides.
@@ -1269,43 +1225,26 @@ fn capture_and_translate(rect: Rect) {
         let (left_limit, right_limit) =
             appearance::sideways_limits(block, &all_blocks, orig, &dropped_icon_words, &obstacles);
         let cover = appearance::extend_cover_to_ink(
-            &captured.pixels,
-            captured.width,
-            captured.height,
+            &retained.pixels,
+            retained.width,
+            retained.height,
             block,
             &cover,
             left_limit,
             right_limit,
         );
         let sampled = appearance::analyze_cover(
-            &captured.pixels,
-            captured.width,
-            captured.height,
+            &retained.pixels,
+            retained.width,
+            retained.height,
             block,
             &cover,
         );
         sampled_colors.push(sampled.text_color);
         sampled_bgs.push(appearance::bg_average(&sampled.bg));
-        let on_screen = Rect {
-            x: rect.x + block.x,
-            y: rect.y + block.y,
-            w: block.w,
-            h: block.h,
-        };
-        let cover_on_screen = Rect {
-            x: rect.x + cover.x,
-            y: rect.y + cover.y,
-            w: cover.w,
-            h: cover.h,
-        };
-        let (bg_bitmap, bg_color) = match &sampled.bg {
-            BgFill::Flat(color) => (0, rgb(color[0], color[1], color[2])),
-            BgFill::Gradient(fill) => {
-                let average = average_bgra_rgb(fill);
-                let bitmap = unsafe { create_gradient_bitmap(fill, cover.w, cover.h) }.unwrap_or(0);
-                (bitmap, rgb(average[0], average[1], average[2]))
-            }
-        };
+        let on_screen = to_screen(block.x, block.y, block.w, block.h);
+        let cover_on_screen = to_screen(cover.x, cover.y, cover.w, cover.h);
+        let (bg_bitmap, bg_color) = bg_fill_resources(&sampled.bg, cover.w, cover.h);
         states.push(BlockState {
             hwnd: 0,
             rect: on_screen,
@@ -1326,7 +1265,6 @@ fn capture_and_translate(rect: Rect) {
                 sampled.text_color[2],
             ),
             text: String::new(),
-            done: false,
             failed: false,
             preserve,
         });
@@ -1401,7 +1339,6 @@ fn capture_and_translate(rect: Rect) {
 fn show_message(text: String) {
     set_trans(|t| {
         t.text = text;
-        t.done = true;
         t.error = None;
         t.generation += 1;
     });
@@ -1497,11 +1434,10 @@ fn start_block_translations() {
         trans,
         generation,
         translator,
-        sources: Arc::new(sources),
+        sources,
         jobs,
         host_raw,
         api_key,
-        total_blocks: total,
         next_job: AtomicUsize::new(0),
         resolved: AtomicUsize::new(0),
         failed_count: AtomicUsize::new(0),
@@ -1520,11 +1456,10 @@ struct TranslationWorkers {
     trans: Arc<Mutex<TransState>>,
     generation: u64,
     translator: Arc<dyn Translator + Send + Sync>,
-    sources: Arc<Vec<String>>,
+    sources: Vec<String>,
     jobs: Vec<TranslationJob>,
     host_raw: isize,
     api_key: String,
-    total_blocks: usize,
     next_job: AtomicUsize,
     resolved: AtomicUsize,
     failed_count: AtomicUsize,
@@ -1553,11 +1488,7 @@ impl TranslationWorkers {
 
     fn run_job(&self, job: &TranslationJob) {
         match job {
-            TranslationJob::Single(index) => {
-                let outcome = self.translate_single(*index);
-                self.log_outcome(*index, &outcome);
-                self.resolve(&outcome);
-            }
+            TranslationJob::Single(index) => self.translate_single(*index),
             TranslationJob::Batch(indices) => self.run_batch(indices),
         }
     }
@@ -1575,38 +1506,41 @@ impl TranslationWorkers {
     }
 
     /// The per-block path: stream one block's translation, publishing
-    /// chunks as they arrive, and post the block's DONE/ERR. A
-    /// creation-failed block returns its error without any of that.
-    fn translate_single(&self, index: usize) -> Result<String, String> {
-        if self.creation_failed(index) {
-            return Err("block window creation failed".to_string());
-        }
-        let host = self.host();
-        let mut full = String::new();
-        let result = self
-            .translator
-            .translate_stream(&self.sources[index], &mut |delta| {
-                full.push_str(delta);
-                publish_block_chunk(&host, &self.trans, self.generation, index, &full);
-            });
-        match &result {
-            Ok(_) => with_block(self.generation, index, |block| block.done = true),
-            Err(_) => with_block(self.generation, index, |block| block.failed = true),
-        }
-        let message = if result.is_ok() {
-            WM_BLOCK_DONE
+    /// chunks as they arrive, post the block's DONE/ERR, log the
+    /// outcome, and resolve the block. A creation-failed block skips
+    /// streaming and posting and resolves directly with its error.
+    fn translate_single(&self, index: usize) {
+        let outcome = if self.creation_failed(index) {
+            Err("block window creation failed".to_string())
         } else {
-            WM_BLOCK_ERR
+            let host = self.host();
+            let mut full = String::new();
+            let result = self
+                .translator
+                .translate_stream(&self.sources[index], &mut |delta| {
+                    full.push_str(delta);
+                    publish_block_chunk(&host, &self.trans, self.generation, index, &full);
+                });
+            if result.is_err() {
+                with_block(self.generation, index, |block| block.failed = true);
+            }
+            let message = if result.is_ok() {
+                WM_BLOCK_DONE
+            } else {
+                WM_BLOCK_ERR
+            };
+            unsafe {
+                let _ = PostMessageW(
+                    Some(&host),
+                    message,
+                    WPARAM(self.generation as usize),
+                    LPARAM(index as isize),
+                );
+            }
+            result
         };
-        unsafe {
-            let _ = PostMessageW(
-                Some(&host),
-                message,
-                WPARAM(self.generation as usize),
-                LPARAM(index as isize),
-            );
-        }
-        result
+        self.log_outcome(index, &outcome);
+        self.resolve(&outcome);
     }
 
     /// One batch of small blocks on a single request. The batch's
@@ -1629,9 +1563,7 @@ impl TranslationWorkers {
         }
         if viable.len() < 2 {
             for &index in &viable {
-                let outcome = self.translate_single(index);
-                self.log_outcome(index, &outcome);
-                self.resolve(&outcome);
+                self.translate_single(index);
             }
             return;
         }
@@ -1653,7 +1585,6 @@ impl TranslationWorkers {
                 let host = self.host();
                 for (&index, translated) in viable.iter().zip(translations.iter()) {
                     publish_block_chunk(&host, &self.trans, self.generation, index, translated);
-                    with_block(self.generation, index, |block| block.done = true);
                     unsafe {
                         let _ = PostMessageW(
                             Some(&host),
@@ -1697,11 +1628,7 @@ impl TranslationWorkers {
     fn fallback_to_singles(&self, indices: &[usize]) {
         std::thread::scope(|scope| {
             for &index in indices {
-                scope.spawn(move || {
-                    let outcome = self.translate_single(index);
-                    self.log_outcome(index, &outcome);
-                    self.resolve(&outcome);
-                });
+                scope.spawn(move || self.translate_single(index));
             }
         });
     }
@@ -1731,14 +1658,14 @@ impl TranslationWorkers {
                 *slot = e.clone();
             }
         }
-        if self.resolved.fetch_add(1, Ordering::SeqCst) + 1 == self.total_blocks {
+        if self.resolved.fetch_add(1, Ordering::SeqCst) + 1 == self.sources.len() {
             let failed = self.failed_count.load(Ordering::SeqCst);
             log(&format!(
                 "translation session done: {} ok, {} failed",
-                self.total_blocks - failed,
+                self.sources.len() - failed,
                 failed
             ));
-            if failed == self.total_blocks && lock(&self.trans).generation == self.generation {
+            if failed == self.sources.len() && lock(&self.trans).generation == self.generation {
                 let error = lock(&self.first_error).clone();
                 set_trans(|t| t.error = Some(error));
                 let host = self.host();
@@ -1758,15 +1685,8 @@ impl TranslationWorkers {
 /// Hide one block's window (its translation failed; the original
 /// English shows again underneath).
 fn hide_block_window(index: usize) {
-    let Some(raw) = with(|s| s.blocks.get(index).map(|b| b.hwnd)).flatten() else {
-        return;
-    };
-    let hwnd = HWND(raw as *mut c_void);
-    if !hwnd.is_invalid() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
+    let raw = with(|s| s.blocks.get(index).map(|b| b.hwnd)).flatten();
+    unsafe { hide_hwnd(raw) };
 }
 
 /// Every block failed: surface the first error in the message window.
@@ -1872,12 +1792,7 @@ fn result_height(needed: i32, selection_h: i32) -> i32 {
 }
 
 unsafe fn fit_result(hwnd: HWND) {
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut client = RECT::default();
     if GetClientRect(Some(&hwnd), &mut client).is_err() {
         return;
     }
@@ -1892,12 +1807,7 @@ unsafe fn fit_result(hwnd: HWND) {
         .flatten()
         .unwrap_or_else(|| ui_px(DEFAULT_RESULT_HEIGHT));
     let screen = virtual_screen();
-    let mut window = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut window = RECT::default();
     let _ = GetWindowRect(Some(&hwnd), &mut window);
     let top = window.top.min(screen.y + screen.h - needed).max(screen.y);
     let fitted = result_height(needed, selection_h);
@@ -1919,12 +1829,7 @@ unsafe fn paint_result(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     if !hdc.is_invalid() {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
+        let mut rect = RECT::default();
         let _ = GetClientRect(Some(&hwnd), &mut rect);
         let background = CreateSolidBrush(rgb(24, 24, 24));
         FillRect(hdc, &rect, background);
@@ -1988,18 +1893,7 @@ unsafe fn create_gradient_bitmap(pixels_bgra: &[u8], w: i32, h: i32) -> Option<i
         ReleaseDC(None, hdc);
         return None;
     }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: 40,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let info = top_down_bgra_bitmap_info(w, h);
     let copied = SetDIBits(
         hdc,
         bitmap,
@@ -2293,15 +2187,11 @@ unsafe fn apply_fit(
                 &to_capture(rect),
                 &to_capture(outcome.cover),
             );
-            new_bg = Some(match &sampled.bg {
-                BgFill::Flat(color) => (0, rgb(color[0], color[1], color[2])),
-                BgFill::Gradient(fill) => {
-                    let average = average_bgra_rgb(fill);
-                    let bitmap =
-                        create_gradient_bitmap(fill, outcome.cover.w, outcome.cover.h).unwrap_or(0);
-                    (bitmap, rgb(average[0], average[1], average[2]))
-                }
-            });
+            new_bg = Some(bg_fill_resources(
+                &sampled.bg,
+                outcome.cover.w,
+                outcome.cover.h,
+            ));
         }
     }
     let mut applied_cover = outcome.cover;
@@ -2569,13 +2459,7 @@ unsafe extern "system" fn host_wndproc(
             handle_hotkey();
             LRESULT(0)
         }
-        WM_BLOCK_CHUNK => {
-            if is_current_generation(wparam) {
-                fit_block(lparam.0 as usize);
-            }
-            LRESULT(0)
-        }
-        WM_BLOCK_DONE => {
+        WM_BLOCK_CHUNK | WM_BLOCK_DONE => {
             if is_current_generation(wparam) {
                 fit_block(lparam.0 as usize);
             }
@@ -2848,7 +2732,6 @@ unsafe fn run() {
         last_rect: None,
         trans: Arc::new(Mutex::new(TransState {
             text: String::new(),
-            done: true,
             error: None,
             generation: 0,
         })),
@@ -2914,6 +2797,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::GetDIBits;
 
     fn point(x: i32, y: i32) -> POINT {
         POINT { x, y }
@@ -3532,18 +3416,7 @@ mod tests {
             blit_background(dst_dc, bitmap, w, h, w / 2, h / 2);
             let (dw, dh) = (w / 2, h / 2);
             let mut out = vec![0u8; (dw * dh * 4) as usize];
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: 40,
-                    biWidth: dw,
-                    biHeight: -dh,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let mut info = top_down_bgra_bitmap_info(dw, dh);
             let got = GetDIBits(
                 screen,
                 dst,

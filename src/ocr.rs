@@ -37,33 +37,22 @@ fn recognize(bmp_bytes: &[u8]) -> Result<OcrResult, String> {
     if bmp_bytes.is_empty() {
         return Err("empty image".into());
     }
-    let stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
-    let writer = DataWriter::CreateDataWriter(&stream).map_err(|e| e.to_string())?;
-    writer.WriteBytes(bmp_bytes).map_err(|e| e.to_string())?;
-    writer
-        .StoreAsync()
-        .map_err(|e| e.to_string())?
-        .get()
-        .map_err(|e| e.to_string())?;
+    recognize_winrt(bmp_bytes).map_err(|e| e.to_string())
+}
+
+fn recognize_winrt(bmp_bytes: &[u8]) -> windows::core::Result<OcrResult> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bmp_bytes)?;
+    writer.StoreAsync()?.get()?;
     let _ = writer.DetachStream();
-    stream.Seek(0).map_err(|e| e.to_string())?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)
-        .map_err(|e| e.to_string())?
-        .get()
-        .map_err(|e| e.to_string())?;
-    let bitmap = decoder
-        .GetSoftwareBitmapAsync()
-        .map_err(|e| e.to_string())?
-        .get()
-        .map_err(|e| e.to_string())?;
+    stream.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
+    let bitmap = decoder.GetSoftwareBitmapAsync()?.get()?;
     let lang_tag = HSTRING::from("en-US");
-    let lang = Language::CreateLanguage(&lang_tag).map_err(|e| e.to_string())?;
-    let engine = OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| e.to_string())?;
-    engine
-        .RecognizeAsync(&bitmap)
-        .map_err(|e| e.to_string())?
-        .get()
-        .map_err(|e| e.to_string())
+    let lang = Language::CreateLanguage(&lang_tag)?;
+    let engine = OcrEngine::TryCreateFromLanguage(&lang)?;
+    engine.RecognizeAsync(&bitmap)?.get()
 }
 
 pub fn recognize_en(bmp_bytes: &[u8]) -> Result<String, String> {

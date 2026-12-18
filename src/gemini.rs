@@ -136,17 +136,24 @@ pub fn batch_system_instruction_for(texts: &[&str]) -> String {
     )
 }
 
-pub fn build_batch_request_body(texts: &[&str]) -> Value {
+fn request_body(system: &str, user: &str) -> Value {
     json!({
         "systemInstruction": {
-            "parts": [{ "text": batch_system_instruction_for(texts) }]
+            "parts": [{ "text": system }]
         },
         "contents": [
             {
-                "parts": [{ "text": join_batch_text(texts) }]
+                "parts": [{ "text": user }]
             }
         ]
     })
+}
+
+pub fn build_batch_request_body(texts: &[&str]) -> Value {
+    request_body(
+        &batch_system_instruction_for(texts),
+        &join_batch_text(texts),
+    )
 }
 
 /// Split a batch response back into one translation per section.
@@ -160,30 +167,21 @@ pub fn split_batch_response(response: &str, expected: usize) -> Option<Vec<Strin
     if expected == 0 {
         return None;
     }
-    let mut sections: Vec<Vec<String>> = Vec::new();
-    let mut current: Option<Vec<String>> = None;
-    let mut markers_seen = 0usize;
+    let mut sections: Vec<Vec<&str>> = Vec::new();
     for line in response.lines() {
         if let Some(n) = marker_number(line) {
             // Markers must arrive strictly in order 1, 2, 3, ...:
-            // the only acceptable marker is the (markers_seen + 1)-th.
+            // the only acceptable marker is the (sections.len() + 1)-th.
             // Anything else is a deviation from the format.
-            markers_seen += 1;
-            if n != markers_seen {
+            if n != sections.len() + 1 {
                 return None;
             }
-            if let Some(done) = current.take() {
-                sections.push(done);
-            }
-            current = Some(Vec::new());
-        } else if let Some(lines) = &mut current {
-            lines.push(line.to_string());
+            sections.push(Vec::new());
+        } else if let Some(lines) = sections.last_mut() {
+            lines.push(line);
         } else if !line.trim().is_empty() {
             return None;
         }
-    }
-    if let Some(done) = current.take() {
-        sections.push(done);
     }
     if sections.len() != expected {
         return None;
@@ -254,16 +252,7 @@ pub fn system_instruction_for(text: &str) -> String {
 }
 
 pub fn build_request_body(text: &str) -> Value {
-    json!({
-        "systemInstruction": {
-            "parts": [{ "text": system_instruction_for(text) }]
-        },
-        "contents": [
-            {
-                "parts": [{ "text": text }]
-            }
-        ]
-    })
+    request_body(&system_instruction_for(text), text)
 }
 
 pub fn format_api_error(code: u16, body: &str) -> String {
@@ -305,8 +294,7 @@ impl GeminiTranslator {
     /// `on_chunk`, returning the assembled text. Shared by the
     /// single-block and batch paths so both get the same request
     /// shape and error surfacing (a status error carries the response
-    /// body). What an empty assembled text means is each caller's own
-    /// decision, so it is not judged here.
+    /// body, and an empty assembled text is an error).
     fn post_stream(&self, body: &Value, on_chunk: &mut dyn FnMut(&str)) -> Result<String, String> {
         if self.api_key.is_empty() {
             return Err("APIキーが未設定です".into());
@@ -350,6 +338,16 @@ impl GeminiTranslator {
                 on_chunk(&delta);
             }
         }
+        if full.trim().is_empty() {
+            // A stream can complete without any transport error while
+            // carrying no text at all (a safety block answers with
+            // promptFeedback only). Returning Ok("") would make a
+            // single-block caller paint nothing over the covered
+            // English, or a batch caller report a split failure
+            // instead of the real cause, so an empty result is an
+            // error for both paths.
+            return Err("Gemini API returned no translation text (empty response)".to_string());
+        }
         Ok(full)
     }
 }
@@ -360,17 +358,7 @@ impl Translator for GeminiTranslator {
         text: &str,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<String, String> {
-        let full = self.post_stream(&build_request_body(text), on_chunk)?;
-        if full.trim().is_empty() {
-            // A stream can complete without any transport error while
-            // carrying no text at all (a safety block answers with
-            // promptFeedback only). Returning Ok("") would make the
-            // caller treat the block as translated and paint nothing
-            // over the already-covered English, so an empty result is
-            // an error and flows through the failure path instead.
-            return Err("Gemini API returned no translation text (empty response)".to_string());
-        }
-        Ok(full)
+        self.post_stream(&build_request_body(text), on_chunk)
     }
 
     fn translate_batch(&self, texts: &[&str]) -> Result<Vec<String>, String> {
@@ -383,12 +371,6 @@ impl Translator for GeminiTranslator {
                 .collect();
         }
         let full = self.post_stream(&build_batch_request_body(texts), &mut |_| {})?;
-        if full.trim().is_empty() {
-            // Same empty-response error as the single-block path (a
-            // safety block answers with no text at all), so the log
-            // names the real cause instead of a split failure.
-            return Err("Gemini API returned no translation text (empty response)".to_string());
-        }
         // An unsplittable response is an error, never a partial
         // result: the caller falls back to per-block requests.
         split_batch_response(&full, texts.len()).ok_or_else(|| {

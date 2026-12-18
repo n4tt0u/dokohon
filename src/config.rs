@@ -98,33 +98,19 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
             return Err(format!("empty token in hotkey spec {:?}", spec));
         }
         let lower = token.to_ascii_lowercase();
-        let is_key = match lower.as_str() {
-            "ctrl" | "control" => {
-                mods |= MOD_CONTROL;
-                false
-            }
-            "alt" => {
-                mods |= MOD_ALT;
-                false
-            }
-            "shift" => {
-                mods |= MOD_SHIFT;
-                false
-            }
-            "win" => {
-                mods |= MOD_WIN;
-                false
-            }
-            _ => true,
-        };
-        if is_key {
-            if key.is_some() {
-                return Err(format!("more than one key token in hotkey spec {:?}", spec));
-            }
-            key =
-                Some(parse_key_token(&lower).ok_or_else(|| {
+        match lower.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" => mods |= MOD_WIN,
+            _ => {
+                if key.is_some() {
+                    return Err(format!("more than one key token in hotkey spec {:?}", spec));
+                }
+                key = Some(parse_key_token(&lower).ok_or_else(|| {
                     format!("unknown token {:?} in hotkey spec {:?}", token, spec)
                 })?);
+            }
         }
     }
     let key = key.ok_or_else(|| format!("no key token in hotkey spec {:?}", spec))?;
