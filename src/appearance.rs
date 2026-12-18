@@ -407,13 +407,8 @@ fn ink_hue_stats(
     (sat_ink, hue_cover_arc(&sectors, sat_ink))
 }
 
-/// Whether a word's text shape makes it worth a pixel-level icon
-/// check at all: the longest alphanumeric run is at most one
-/// character. Real words of two or more letters are never icon
-/// candidates, and neither is anything the pixel tests would have
-/// to guess about — the gate keeps the pixel tests away from real
-/// text almost everywhere.
-fn word_is_icon_suspect(text: &str) -> bool {
+/// The longest run of alphanumeric characters in a word's text.
+fn longest_alnum_run(text: &str) -> usize {
     let mut best = 0usize;
     let mut run = 0usize;
     for c in text.chars() {
@@ -424,12 +419,22 @@ fn word_is_icon_suspect(text: &str) -> bool {
             run = 0;
         }
     }
-    best <= 1
+    best
 }
 
-/// Whether a suspect word's pixels say "icon", not "glyph". Two
-/// independent tests, both measured on a real IDE start screen
-/// whose toolbar icons OCR read as words:
+/// Whether a word's text shape makes it worth a pixel-level icon
+/// check at all: the longest alphanumeric run is at most one
+/// character. Real words of two or more letters are never icon
+/// candidates, and neither is anything the pixel tests would have
+/// to guess about — the gate keeps the pixel tests away from real
+/// text almost everywhere.
+fn word_is_icon_suspect(text: &str) -> bool {
+    longest_alnum_run(text) <= 1
+}
+
+/// Whether a suspect word's pixels say "icon", not "glyph". Three
+/// independent tests, each measured on real screens whose icons
+/// OCR read as words:
 ///
 /// - Multi-hue ink: a gradient logo read as "A" spreads its
 ///   saturated ink over a 7-sector hue arc (red + cyan + blue
@@ -447,12 +452,19 @@ fn word_is_icon_suspect(text: &str) -> bool {
 ///   button keeps its letters (two or more, so not suspect), and
 ///   a word on its own line's highlight sees ring == line
 ///   background, so neither trips this.
+/// - A drawn frame: see `word_has_frame_shape`. A monochrome
+///   outline icon (an app mark read as "(E)", a folder read as
+///   "D") defeats both tests above by design — one hue, and the
+///   ring around it is the line's own background — but its
+///   outline runs straight along the word rectangle's edges and
+///   its hollow interior encloses a void no glyph encloses.
 fn word_looks_like_icon(
     pixels: &[u8],
     img_w: i32,
     img_h: i32,
     word: &crate::ocr::OcrWord,
     line_bg: [u8; 3],
+    line_h: i32,
 ) -> bool {
     // T1: multi-hue ink (a gradient logo / app mark). Bucket
     // fragmentation alone cannot judge this — large real glyphs
@@ -471,38 +483,224 @@ fn word_looks_like_icon(
     if sat_ink >= 30 && arc >= 6 {
         return true;
     }
-    let Some((ring, share)) =
-        ring_mode_color(pixels, img_w, img_h, word.x, word.y, word.w, word.h, 3)
-    else {
-        return false;
+    // T2: a foreign flat island under the glyph (a button disc).
+    // A missing ring sample skips only this test, not the rest.
+    let t2 = match ring_mode_color(pixels, img_w, img_h, word.x, word.y, word.w, word.h, 3) {
+        Some((ring, share))
+            if share >= 0.85
+                && color_dist_sq(ring, line_bg) >= INK_DISTANCE_SQ
+                && contrast_ratio(ring, line_bg) < MIN_CONTRAST =>
+        {
+            // The surface must be a surface, not a chip: a real
+            // one-character token can sit on a small local
+            // highlight (an inline-code chip, a keytop) whose fill
+            // passes every test above, while a button disc extends
+            // well past the word in every direction. Probe the
+            // frame beyond the inner ring — if the same color does
+            // not dominate there too, the "surface" is chip-sized
+            // and the word keeps its text.
+            match ring_mode_color(
+                pixels,
+                img_w,
+                img_h,
+                word.x - 3,
+                word.y - 3,
+                word.w + 6,
+                word.h + 6,
+                (word.h / 2).max(4),
+            ) {
+                Some((outer_color, outer_share)) => {
+                    outer_share >= 0.70 && color_dist_sq(outer_color, ring) < INK_DISTANCE_SQ
+                }
+                None => false,
+            }
+        }
+        _ => false,
     };
-    if !(share >= 0.85
-        && color_dist_sq(ring, line_bg) >= INK_DISTANCE_SQ
-        && contrast_ratio(ring, line_bg) < MIN_CONTRAST)
-    {
+    if t2 {
+        return true;
+    }
+    // T3: a drawn frame (an outline icon read as a letter).
+    word_has_frame_shape(pixels, img_w, img_h, word, line_bg, line_h)
+}
+
+/// Ink coverage of a word rectangle's four edges, in the order
+/// [top, bottom, left, right]: for the top and bottom edges, the
+/// share of the rectangle's columns whose outer band holds ink;
+/// for the left and right, the share of its rows. The band is
+/// 2px (less for tiny rectangles); ink is a pixel at least
+/// INK_DISTANCE from the line background.
+fn word_edge_coverages(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    word: &crate::ocr::OcrWord,
+    bg: [u8; 3],
+) -> [f64; 4] {
+    let mut cov = [0.0; 4];
+    if word.w <= 0 || word.h <= 0 || img_w <= 0 {
+        return cov;
+    }
+    let band = 2.min(word.w).min(word.h).max(1);
+    let ink = |x: i32, y: i32| {
+        x >= 0
+            && y >= 0
+            && x < img_w
+            && y < img_h
+            && color_dist_sq(px_rgb(pixels, img_w, x, y), bg) >= INK_DISTANCE_SQ
+    };
+    let mut hits = 0;
+    for x in word.x..word.x + word.w {
+        if (0..band).any(|d| ink(x, word.y + d)) {
+            hits += 1;
+        }
+    }
+    cov[0] = hits as f64 / word.w as f64;
+    let mut hits = 0;
+    for x in word.x..word.x + word.w {
+        if (0..band).any(|d| ink(x, word.y + word.h - 1 - d)) {
+            hits += 1;
+        }
+    }
+    cov[1] = hits as f64 / word.w as f64;
+    let mut hits = 0;
+    for y in word.y..word.y + word.h {
+        if (0..band).any(|d| ink(word.x + d, y)) {
+            hits += 1;
+        }
+    }
+    cov[2] = hits as f64 / word.h as f64;
+    let mut hits = 0;
+    for y in word.y..word.y + word.h {
+        if (0..band).any(|d| ink(word.x + word.w - 1 - d, y)) {
+            hits += 1;
+        }
+    }
+    cov[3] = hits as f64 / word.h as f64;
+    cov
+}
+
+/// The share of a word rectangle's area that is enclosed
+/// background: pixels within INK_DISTANCE of the line background
+/// that cannot be reached from the rectangle's border without
+/// crossing ink (4-connected flood). A hollow drawn shape — an
+/// outline icon's frame, a magnifier's ring — encloses a large
+/// void; open glyphs and solid marks enclose almost none.
+/// Measured across the fixture corpus: real one-letter words and
+/// symbol tokens stay at or below 0.13 (the maximum is the
+/// counter of a real "a"), while the absorbed icons sit at 0.29
+/// and above. Rectangles too large to be a word are not judged.
+fn enclosed_void_share(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    word: &crate::ocr::OcrWord,
+    bg: [u8; 3],
+) -> f64 {
+    let (w, h) = (word.w, word.h);
+    if w <= 0 || h <= 0 || img_w <= 0 || (w as i64) * (h as i64) > 4_000_000 {
+        return 0.0;
+    }
+    let mut ink_mask = vec![false; (w * h) as usize];
+    for ly in 0..h {
+        for lx in 0..w {
+            let (x, y) = (word.x + lx, word.y + ly);
+            if x >= 0 && y >= 0 && x < img_w && y < img_h {
+                ink_mask[(ly * w + lx) as usize] =
+                    color_dist_sq(px_rgb(pixels, img_w, x, y), bg) >= INK_DISTANCE_SQ;
+            }
+        }
+    }
+    let idx = |lx: i32, ly: i32| (ly * w + lx) as usize;
+    let mut reached = vec![false; (w * h) as usize];
+    let mut stack: Vec<(i32, i32)> = Vec::new();
+    for lx in 0..w {
+        for ly in [0, h - 1] {
+            if !ink_mask[idx(lx, ly)] && !reached[idx(lx, ly)] {
+                reached[idx(lx, ly)] = true;
+                stack.push((lx, ly));
+            }
+        }
+    }
+    for ly in 0..h {
+        for lx in [0, w - 1] {
+            if !ink_mask[idx(lx, ly)] && !reached[idx(lx, ly)] {
+                reached[idx(lx, ly)] = true;
+                stack.push((lx, ly));
+            }
+        }
+    }
+    while let Some((lx, ly)) = stack.pop() {
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, ny) = (lx + dx, ly + dy);
+            if nx >= 0
+                && ny >= 0
+                && nx < w
+                && ny < h
+                && !ink_mask[idx(nx, ny)]
+                && !reached[idx(nx, ny)]
+            {
+                reached[idx(nx, ny)] = true;
+                stack.push((nx, ny));
+            }
+        }
+    }
+    let void = (0..(w * h) as usize)
+        .filter(|&i| !ink_mask[i] && !reached[i])
+        .count();
+    void as f64 / (w * h) as f64
+}
+
+/// Whether a suspect word's shape is a drawn frame rather than a
+/// glyph. The frame's outline runs straight along at least three
+/// of the word rectangle's four edges (coverage >= 0.80; a curved
+/// or stemmed glyph reaches that on at most one edge — measured
+/// maxima for real O/0 letters are ~0.52, and a real D touches
+/// 0.80 on its stem edge only), the hollow interior encloses a
+/// void of at least 0.20 of the rectangle (the glyphs that do hug
+/// three or more edges — S, g, I, ! — enclose ~0; counter-bearing
+/// letters stay at or below 0.13), and the mark spans at least
+/// 0.8 of its line's height, as the icons it convicts do
+/// (0.95-1.0 measured; a real capital sits at ~0.7 of its line).
+/// Measured on the whole-screen fixture at both scales: the app
+/// mark "(E)"/"[E" (all four edges 0.92-1.00, void 0.29/0.39) and
+/// the folder read as "D" (three to four edges 0.84-1.00, void
+/// 0.34/0.55).
+fn word_has_frame_shape(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    word: &crate::ocr::OcrWord,
+    line_bg: [u8; 3],
+    line_h: i32,
+) -> bool {
+    if word.w <= 0 || word.h <= 0 || line_h <= 0 || word.h * 5 < line_h * 4 {
         return false;
     }
-    // The surface must be a surface, not a chip: a real
-    // one-character token can sit on a small local
-    // highlight (an inline-code chip, a keytop) whose fill
-    // passes every test above, while a button disc extends
-    // well past the word in every direction. Probe the
-    // frame beyond the inner ring — if the same color does
-    // not dominate there too, the "surface" is chip-sized
-    // and the word keeps its text.
-    let Some((outer_color, outer_share)) = ring_mode_color(
-        pixels,
-        img_w,
-        img_h,
-        word.x - 3,
-        word.y - 3,
-        word.w + 6,
-        word.h + 6,
-        (word.h / 2).max(4),
-    ) else {
-        return false;
-    };
-    outer_share >= 0.70 && color_dist_sq(outer_color, ring) < INK_DISTANCE_SQ
+    let cov = word_edge_coverages(pixels, img_w, img_h, word, line_bg);
+    cov.iter().filter(|&&c| c >= 0.80).count() >= 3
+        && enclosed_void_share(pixels, img_w, img_h, word, line_bg) >= 0.20
+}
+
+/// Rebuild a line's text and rectangle from a subset of its
+/// words, after a cleaning stage removed the rest.
+fn rebuild_line(words: Vec<crate::ocr::OcrWord>) -> OcrLine {
+    let left = words.iter().map(|w| w.x).min().unwrap_or(0);
+    let top = words.iter().map(|w| w.y).min().unwrap_or(0);
+    let right = words.iter().map(|w| w.x + w.w).max().unwrap_or(0);
+    let bottom = words.iter().map(|w| w.y + w.h).max().unwrap_or(0);
+    OcrLine {
+        text: words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+        words,
+    }
 }
 
 /// Remove OCR "words" that are actually icons from every line,
@@ -519,11 +717,10 @@ fn word_looks_like_icon(
 /// tests key on pixel evidence a real glyph cannot produce, so
 /// real one-letter words ("a", "I") and symbol tokens ("@", "$")
 /// survive: they are single-hue and sit on their own line's
-/// background. One shape deliberately survives too: a monochrome
-/// outline icon read as a letter (a folder read as "D") is
-/// pixel-indistinguishable from the letter itself; when it forms
-/// its own line the content filter already keeps it out of every
-/// translation request, and it stays visible untouched.
+/// background. One shape still survives these tests: a plain ring
+/// or a genuinely glyph-shaped mark (a magnifier read as "Q") —
+/// its conviction needs the spacing evidence of
+/// `detach_edge_icon_words`, which runs next.
 ///
 /// Lines without word-level data pass through unchanged. A line
 /// whose words are all removed disappears; a partially cleaned
@@ -561,7 +758,7 @@ pub fn drop_icon_words(
         let mut kept: Vec<crate::ocr::OcrWord> = Vec::new();
         for w in &line.words {
             if word_is_icon_suspect(&w.text)
-                && word_looks_like_icon(pixels, img_w, img_h, w, line_bg)
+                && word_looks_like_icon(pixels, img_w, img_h, w, line_bg, line.h)
             {
                 dropped.push(w.clone());
             } else {
@@ -575,24 +772,173 @@ pub fn drop_icon_words(
         if kept.is_empty() {
             continue;
         }
-        let left = kept.iter().map(|w| w.x).min().unwrap_or(0);
-        let top = kept.iter().map(|w| w.y).min().unwrap_or(0);
-        let right = kept.iter().map(|w| w.x + w.w).max().unwrap_or(0);
-        let bottom = kept.iter().map(|w| w.y + w.h).max().unwrap_or(0);
-        out.push(OcrLine {
-            text: kept
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-            x: left,
-            y: top,
-            w: right - left,
-            h: bottom - top,
-            words: kept,
-        });
+        out.push(rebuild_line(kept));
     }
     (out, dropped)
+}
+
+/// Whether a word at a line's edge could be an icon for the
+/// spacing test in `detach_edge_icon_words`: at most three
+/// characters, at most a two-character alphanumeric run, and at
+/// least one letter. The letter requirement keeps the test away
+/// from tokens that are legitimately numeric or symbolic — "-1"
+/// in "-1 Iron and Obsidian costs" is real text, and a bullet is
+/// a symbol that belongs to its item, not a word.
+fn edge_token_is_suspect(text: &str) -> bool {
+    text.chars().count() <= 3
+        && text.chars().any(|c| c.is_alphabetic())
+        && longest_alnum_run(text) <= 2
+}
+
+/// Whether the suspect token at one edge of a line detaches,
+/// judged by the gap between it and the rest of the line. The
+/// gap must be wide in the line's own terms: at least twice the
+/// tightest other word gap in the line and at least half the
+/// line height. Gaps under 2px are contact, not spacing, and do
+/// not set the base. (Measured icon gaps: 0.6-1.4 line heights
+/// and 2.0-4.8x the tightest real gap; the widest real edge
+/// tokens in the corpus — a code sample's trailing "'x", a
+/// table's "1m" — reach only ~0.55 of the required ratio.) A
+/// two-word line has no other gap to compare against, so there
+/// the gap must reach 0.6 of the line height AND the token's
+/// pixels must enclose the void of a hollow drawn shape (see
+/// `enclosed_void_share`): the magnifier read as "Q" encloses
+/// 0.33 of its rectangle, while a real "A" or "I" at a line's
+/// edge encloses at most 0.13. What remains after detaching
+/// must still hold a real word (a two-plus-character
+/// alphanumeric run), so a line is never reduced to symbols —
+/// `detach_edge_icon_words` re-checks that promise for the case
+/// where both edges detach at once.
+fn edge_token_detaches(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    line: &OcrLine,
+    words: &[crate::ocr::OcrWord],
+    gaps: &[i32],
+    leading: bool,
+    line_bg: [u8; 3],
+) -> bool {
+    let (cand, gap, others, rest) = if leading {
+        (&words[0], gaps[0], &gaps[1..], &words[1..])
+    } else {
+        let last = words.len() - 1;
+        (
+            &words[last],
+            gaps[last - 1],
+            &gaps[..last - 1],
+            &words[..last],
+        )
+    };
+    if !edge_token_is_suspect(&cand.text) {
+        return false;
+    }
+    if !rest.iter().any(|w| longest_alnum_run(&w.text) >= 2) {
+        return false;
+    }
+    match others.iter().copied().filter(|&g| g >= 2).min() {
+        Some(base) => gap >= 2 * base && gap * 2 >= line.h,
+        None => {
+            gap * 5 >= line.h * 3
+                && enclosed_void_share(pixels, img_w, img_h, cand, line_bg) >= 0.25
+        }
+    }
+}
+
+/// Detach icon words that OCR merged into a line's edges, after
+/// `drop_icon_words` has taken the words pixel evidence alone
+/// can convict. On a large, text-rich canvas WinRT OCR attaches
+/// nearby icon strokes to the nearest line as a "word" — an app
+/// mark read as "(E)" beside the window title, a magnifier read
+/// as "Q" beside "Search", a folder read as "D", a branch mark
+/// read as "to". A plain ring or a two-letter mark has a glyph's
+/// shape, so the intake pixel tests cannot convict it (a fill or
+/// void threshold that catches the magnifier also catches real
+/// "Ö"/"0" glyphs — their measured values interleave). What the
+/// pixel tests cannot see is the spacing: an icon sits at an
+/// icon's distance from the text it decorates, not at a word's
+/// distance, so the detached token is judged by the gap evidence
+/// in `edge_token_detaches` instead.
+///
+/// The detached words leave their lines' text and span, and come
+/// back with the lines exactly like dropped words: the caller
+/// registers their rectangles as obstacles, so the icon is never
+/// painted over and the garbage token never reaches the
+/// translator. Lines without word-level data, and lines where
+/// neither edge token detaches, pass through unchanged.
+pub fn detach_edge_icon_words(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    lines: Vec<OcrLine>,
+) -> (Vec<OcrLine>, Vec<crate::ocr::OcrWord>) {
+    if img_w <= 0 || img_h <= 0 || pixels.len() != (img_w as usize) * (img_h as usize) * 4 {
+        return (lines, Vec::new());
+    }
+    let mut out: Vec<OcrLine> = Vec::new();
+    let mut detached: Vec<crate::ocr::OcrWord> = Vec::new();
+    for line in lines {
+        if line.words.len() < 2 {
+            out.push(line);
+            continue;
+        }
+        let Some((line_bg, _)) = ring_mode_color(
+            pixels, img_w, img_h, line.x, line.y, line.w, line.h, BAND_PX,
+        ) else {
+            out.push(line);
+            continue;
+        };
+        let mut words: Vec<crate::ocr::OcrWord> = line.words.clone();
+        words.sort_by_key(|w| w.x);
+        // Gaps are measured against the running right edge, not
+        // the immediate predecessor: a word contained inside an
+        // earlier word's span must not inflate the next word's
+        // gap (its distance from the text is to the outer word).
+        let mut gaps: Vec<i32> = Vec::with_capacity(words.len() - 1);
+        let mut max_right = words[0].x + words[0].w;
+        for w in &words[1..] {
+            gaps.push(w.x - max_right);
+            max_right = max_right.max(w.x + w.w);
+        }
+        // Both verdicts judge the line as OCR built it; a token
+        // detached at one edge never changes the other's evidence.
+        let lead = edge_token_detaches(pixels, img_w, img_h, &line, &words, &gaps, true, line_bg);
+        let trail = edge_token_detaches(pixels, img_w, img_h, &line, &words, &gaps, false, line_bg);
+        // Each verdict protects its own remainder, but a token
+        // with a two-character run is both a suspect and a valid
+        // remainder for the other edge: if both edges detach, the
+        // remainder is the middle alone, so re-check it. When the
+        // middle holds no real word, neither edge detaches.
+        let (lead, trail) = if lead && trail {
+            let middle_has_word = words[1..words.len() - 1]
+                .iter()
+                .any(|w| longest_alnum_run(&w.text) >= 2);
+            (middle_has_word, middle_has_word)
+        } else {
+            (lead, trail)
+        };
+        if !lead && !trail {
+            out.push(line);
+            continue;
+        }
+        let n = words.len();
+        let mut kept: Vec<crate::ocr::OcrWord> = Vec::new();
+        for (i, w) in words.into_iter().enumerate() {
+            if (i == 0 && lead) || (i == n - 1 && trail) {
+                detached.push(w);
+            } else {
+                kept.push(w);
+            }
+        }
+        if kept.is_empty() {
+            // The joint re-check above keeps a real word in the
+            // remainder, so this is unreachable; never emit a
+            // phantom line if it somehow happened anyway.
+            continue;
+        }
+        out.push(rebuild_line(kept));
+    }
+    (out, detached)
 }
 
 /// How a block's background is repainted under the translation.
@@ -4362,6 +4708,526 @@ mod tests {
         assert_eq!(cleaned, vec![plain]);
     }
 
+    // ---------- frame-shaped icon words (F-A) ----------
+
+    #[test]
+    fn frame_shaped_app_mark_is_dropped() {
+        // Measured on the whole-screen fixture (the app mark read
+        // as "(E)"): a rounded square outline with a letter inside,
+        // 14x14 on a 14px line — every edge covered, void 0.29.
+        let img = image(80, 40, |x, y| {
+            let in_sq = (10..24).contains(&x) && (10..24).contains(&y);
+            let border = in_sq && (x < 12 || x >= 22 || y < 12 || y >= 22);
+            let inner_e = (15..20).contains(&x)
+                && (13..21).contains(&y)
+                && (x < 16 || y < 14 || (16..18).contains(&y) || y >= 20);
+            if border || inner_e {
+                [200, 200, 200]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![
+            word("(E)", 10, 10, 14, 14),
+            word("T3", 43, 10, 16, 14),
+            word("code", 63, 10, 20, 14),
+        ]);
+        let (lines, dropped) = drop_icon_words(&img, 80, 40, vec![line]);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].text, "(E)");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "T3 code");
+        assert_eq!(lines[0].x, 43);
+    }
+
+    #[test]
+    fn frame_shaped_folder_word_is_dropped() {
+        // The folder read as "D" on the measured screen: the
+        // folder outline IS the glyph — straight sides, flat top
+        // and bottom. 12x10 on a 10px line; void 0.34 measured.
+        let img = image(120, 40, |x, y| {
+            let border = (10..22).contains(&x)
+                && (10..20).contains(&y)
+                && (x < 12 || x >= 20 || y < 12 || y >= 18);
+            if border {
+                [200, 200, 200]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![
+            word("D", 10, 10, 12, 10),
+            word("Current", 28, 10, 40, 10),
+            word("checkout", 71, 10, 45, 10),
+        ]);
+        let (lines, dropped) = drop_icon_words(&img, 120, 40, vec![line]);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].text, "D");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Current checkout");
+    }
+
+    #[test]
+    fn ring_shaped_zero_glyph_is_kept() {
+        // A real "0" is a ring too, but its strokes are curved:
+        // the ring touches the word rectangle's edges only near
+        // the middle of each side, so no three edges reach 0.80
+        // coverage. Drawn as an ellipse outline 12x14.
+        let img = image(60, 40, |x, y| {
+            let (cx, cy) = ((x as f64 - 15.5) / 5.5, (y as f64 - 16.5) / 6.5);
+            let r = (cx * cx + cy * cy).sqrt();
+            if (0.62..=1.0).contains(&r) {
+                [220, 220, 220]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![
+            word("0", 10, 10, 12, 14),
+            word("items", 26, 10, 28, 14),
+        ]);
+        let (lines, dropped) = drop_icon_words(&img, 60, 40, vec![line]);
+        assert!(dropped.is_empty());
+        assert_eq!(lines[0].text, "0 items");
+    }
+
+    #[test]
+    fn umlaut_glyph_is_kept_by_the_frame_test() {
+        // The measured trap for hollow-shape tests: a real "Ö" in
+        // a code sample is hollow like a ring (void 0.36) — but
+        // curved, so its edges never reach frame coverage.
+        let img = image(60, 40, |x, y| {
+            let (cx, cy) = ((x as f64 - 15.5) / 5.5, (y as f64 - 18.5) / 6.5);
+            let r = (cx * cx + cy * cy).sqrt();
+            let dots = ((13..15).contains(&x) || (17..19).contains(&x)) && (10..12).contains(&y);
+            if (0.62..=1.0).contains(&r) || dots {
+                [220, 220, 220]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![
+            word("Ö", 10, 10, 12, 16),
+            word("test", 26, 12, 22, 12),
+        ]);
+        let (lines, dropped) = drop_icon_words(&img, 60, 40, vec![line]);
+        assert!(dropped.is_empty());
+        assert_eq!(lines[0].text, "Ö test");
+    }
+
+    #[test]
+    fn stem_letter_encloses_no_void_and_is_kept() {
+        // "I" hugs all four edges at full coverage — the stem
+        // crosses both side bands, the serifs span the top and
+        // bottom bands — but it is solid: it encloses no void,
+        // so the frame test's void term is the only thing that
+        // keeps it, and this test pins exactly that.
+        let img = image(50, 40, |x, y| {
+            let stem = (13..16).contains(&x) && (10..24).contains(&y);
+            let serifs = (12..17).contains(&x) && ((10..12).contains(&y) || (22..24).contains(&y));
+            if stem || serifs {
+                [220, 220, 220]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![word("I", 12, 10, 5, 14), word("am", 23, 10, 16, 14)]);
+        let (lines, dropped) = drop_icon_words(&img, 50, 40, vec![line]);
+        assert!(dropped.is_empty());
+        assert_eq!(lines[0].text, "I am");
+    }
+
+    #[test]
+    fn real_d_glyph_is_kept_by_the_frame_test() {
+        // A real "D": the stem covers the left edge fully, but
+        // the curved bowl touches the other three edges only
+        // near their midpoints — one edge at frame coverage, not
+        // three, however hollow the counter is.
+        let img = image(60, 40, |x, y| {
+            let (cx, cy) = ((x as f64 - 15.5) / 5.5, (y as f64 - 16.5) / 6.5);
+            let r = (cx * cx + cy * cy).sqrt();
+            let bowl = (0.62..=1.0).contains(&r) && x >= 10;
+            let stem = (10..13).contains(&x) && (10..24).contains(&y);
+            if bowl || stem {
+                [220, 220, 220]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![
+            word("D", 10, 10, 12, 14),
+            word("items", 26, 10, 28, 14),
+        ]);
+        let (lines, dropped) = drop_icon_words(&img, 60, 40, vec![line]);
+        assert!(dropped.is_empty());
+        assert_eq!(lines[0].text, "D items");
+    }
+
+    #[test]
+    fn frame_below_the_height_ratio_is_kept() {
+        // The app-mark frame drawn at 0.7 of its line's height
+        // (a tall neighbour sets the line height): the frame
+        // test's height term keeps it — measured icons span
+        // 0.95-1.0 of their line, real capitals ~0.7.
+        let img = image(80, 40, |x, y| {
+            let in_sq = (10..24).contains(&x) && (13..27).contains(&y);
+            let border = in_sq && (x < 12 || x >= 22 || y < 15 || y >= 25);
+            if border {
+                [200, 200, 200]
+            } else {
+                [30, 30, 30]
+            }
+        });
+        let line = line_with_words(vec![
+            word("(E)", 10, 13, 14, 14),
+            word("Tall", 30, 10, 20, 20),
+        ]);
+        let (lines, dropped) = drop_icon_words(&img, 80, 40, vec![line]);
+        assert!(dropped.is_empty());
+        assert_eq!(lines[0].text, "(E) Tall");
+    }
+
+    // ---------- edge detachment (F-B) ----------
+
+    /// Flat dark canvas for the detachment tests: the verdicts
+    /// are geometric (plus, for two-word lines, the enclosed-void
+    /// share), so only the candidate's own pixels are drawn.
+    fn detach_canvas() -> Vec<u8> {
+        image(1000, 60, |_, _| [25, 25, 28])
+    }
+
+    #[test]
+    fn edge_detach_removes_absorbed_app_mark() {
+        // "(E) T3 code" at the measured geometry (line height 14,
+        // gap 19, tightest other gap 4): the frame test already
+        // convicts this token on real pixels; with a blank canvas
+        // only the spacing evidence remains, and it must convict
+        // too — the two routes back each other up.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("(E)", 21, 15, 14, 14),
+            word("T3", 54, 15, 16, 14),
+            word("code", 74, 15, 30, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].text, "(E)");
+        assert_eq!(lines[0].text, "T3 code");
+        assert_eq!(lines[0].x, 54);
+    }
+
+    #[test]
+    fn edge_detach_removes_branch_mark_read_as_to() {
+        // "to main Full access" at the measured geometry: the
+        // branch icon's gap (8) is 2.7x the tightest real gap (3)
+        // on a 10px line. The token has a two-letter run, so the
+        // intake suspect gate never even pixel-tests it.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("to", 795, 20, 10, 10),
+            word("main", 813, 20, 22, 10),
+            word("Full", 874, 20, 20, 10),
+            word("access", 897, 20, 30, 10),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].text, "to");
+        assert_eq!(lines[0].text, "main Full access");
+    }
+
+    #[test]
+    fn edge_detach_two_word_line_needs_the_void() {
+        // The magnifier read as "Q" beside "Search": a two-word
+        // line, so no comparison gap exists — the gap alone
+        // (10px on a 14px line) must not convict; the ring's
+        // enclosed void (0.33 measured) completes the evidence.
+        // Drawn as a ring outline with a handle stroke.
+        let img = image(120, 40, |x, y| {
+            let (cx, cy) = ((x as f64 - 15.5) / 5.5, (y as f64 - 15.5) / 5.5);
+            let r = (cx * cx + cy * cy).sqrt();
+            let ring = (0.78..=1.02).contains(&r);
+            let handle = (19..24).contains(&x) && x - 19 == y - 19 && (19..24).contains(&y);
+            if ring || handle {
+                [200, 200, 200]
+            } else {
+                [25, 25, 28]
+            }
+        });
+        let line = line_with_words(vec![
+            word("Q", 10, 10, 14, 14),
+            word("Search", 34, 10, 36, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 120, 40, vec![line]);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].text, "Q");
+        assert_eq!(lines[0].text, "Search");
+    }
+
+    #[test]
+    fn edge_detach_keeps_a_real_a_before_search() {
+        // The same two-word geometry with a real "A" drawn in
+        // (two strokes and a crossbar): the strokes enclose no
+        // void in this drawing, and measured real "A"s stay at
+        // or under 0.13 — far under the 0.25 gate, so the word
+        // stays.
+        let img = image(120, 40, |x, y| {
+            let t = (23 - y) * 3 / 7;
+            let left = (10..13).contains(&x) && x - 10 <= t + 1;
+            let right = (18..21).contains(&x) && 20 - x <= t + 1;
+            let bar = (13..18).contains(&x) && (17..19).contains(&y);
+            if (left || right || bar) && (10..24).contains(&y) {
+                [200, 200, 200]
+            } else {
+                [25, 25, 28]
+            }
+        });
+        let line = line_with_words(vec![
+            word("A", 10, 10, 12, 14),
+            word("Search", 32, 10, 36, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 120, 40, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "A Search");
+    }
+
+    #[test]
+    fn edge_detach_keeps_bullets_and_numeric_tokens() {
+        // A bullet is a symbol, not a word: it never faces the
+        // test. A leading "-1" is real text (a cost), protected
+        // by the letter requirement.
+        let img = detach_canvas();
+        let bullet = line_with_words(vec![
+            word("•", 10, 10, 6, 14),
+            word("Item", 30, 10, 24, 14),
+            word("one", 58, 10, 20, 14),
+        ]);
+        let cost = line_with_words(vec![
+            word("-1", 10, 30, 14, 14),
+            word("Iron", 40, 30, 24, 14),
+            word("and", 68, 30, 20, 14),
+            word("Obsidian", 92, 30, 44, 14),
+            word("costs", 140, 30, 28, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![bullet, cost]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "• Item one");
+        assert_eq!(lines[1].text, "-1 Iron and Obsidian costs");
+    }
+
+    #[test]
+    fn edge_detach_keeps_tightly_spaced_table_token() {
+        // A real table row ("USB Cable 1m") at its measured
+        // geometry: the trailing "1m" gap is 17px where the test
+        // would require 32 — real data spacing, kept.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("USB", 133, 10, 90, 32),
+            word("Cable", 239, 10, 117, 33),
+            word("1m", 373, 10, 59, 32),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "USB Cable 1m");
+    }
+
+    #[test]
+    fn edge_detach_keeps_code_sample_trailing_token() {
+        // A compiler warning line ending in "'x" at its measured
+        // geometry: gap 39 where 64 is required. The apostrophe
+        // token is real code text, kept.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("warning:", 60, 10, 210, 43),
+            word("unused", 312, 10, 159, 33),
+            word("variable", 503, 10, 217, 34),
+            word("'x", 759, 10, 44, 33),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "warning: unused variable 'x");
+    }
+
+    #[test]
+    fn edge_detach_removes_trailing_chevron() {
+        // A dropdown chevron read as "v" at the end of a game
+        // title line, at its measured geometry: gap 14 where the
+        // tightest real gap is 6. The glyph IS a chevron (verified
+        // against the real pixels) — detaching is the fix, not a
+        // false positive.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("Symphony", 33, 10, 124, 25),
+            word("of", 165, 10, 24, 20),
+            word("War", 195, 10, 46, 19),
+            word("2", 249, 10, 13, 19),
+            word("v", 276, 16, 14, 8),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].text, "v");
+        assert_eq!(lines[0].text, "Symphony of War 2");
+    }
+
+    #[test]
+    fn edge_detach_keeps_ordinary_two_word_line() {
+        // "In stock": a two-letter leading word at normal word
+        // spacing — the gap (0.36 of the line height) is nowhere
+        // near the two-word bar, and no void is even consulted.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("In", 10, 10, 12, 14),
+            word("stock", 27, 10, 30, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "In stock");
+    }
+
+    #[test]
+    fn edge_detach_passes_wordless_and_single_word_lines_through() {
+        let img = detach_canvas();
+        let bare = line("plain", 5, 5, 30, 12);
+        let single = line_with_words(vec![word("Q", 10, 30, 14, 14)]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![bare, single]);
+        assert!(detached.is_empty());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].text, "Q");
+    }
+
+    #[test]
+    fn edge_detach_requires_a_real_word_remainder() {
+        // "Q" floats at an icon's distance from a bullet, and
+        // the gap evidence alone (gap 20 against a base of 4)
+        // would convict it — the only thing that keeps it is
+        // the remainder protection: nothing with a real-word
+        // run may be removed to leave symbols and a lone letter.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("Q", 10, 10, 14, 14),
+            word("•", 44, 10, 6, 14),
+            word("x", 54, 10, 8, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "Q • x");
+    }
+
+    #[test]
+    fn edge_detach_both_edges_keep_a_symbol_only_middle() {
+        // Both edges pass their individual verdicts ("to" sees
+        // "go" as its remainder, "go" sees "to"), but detaching
+        // both would leave only symbols — the joint re-check
+        // suppresses both.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("to", 10, 10, 10, 14),
+            word("-", 40, 10, 4, 14),
+            word("/", 50, 10, 4, 14),
+            word("go", 74, 10, 14, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "to - / go");
+    }
+
+    #[test]
+    fn edge_detach_both_edges_with_a_real_middle() {
+        // The positive counterpart: both edges detach when the
+        // middle keeps a real word.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("to", 10, 10, 10, 14),
+            word("main", 40, 10, 22, 14),
+            word("Full", 68, 10, 20, 14),
+            word("v", 108, 10, 10, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert_eq!(detached.len(), 2);
+        assert_eq!(lines[0].text, "main Full");
+    }
+
+    #[test]
+    fn edge_detach_keeps_a_three_letter_word_at_a_wide_gap() {
+        // "The" has a three-character run: it is a word, never a
+        // suspect, however wide its gap is.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("The", 10, 10, 20, 14),
+            word("quick", 60, 10, 30, 14),
+            word("brown", 94, 10, 34, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "The quick brown");
+    }
+
+    #[test]
+    fn edge_detach_needs_the_absolute_gap_too() {
+        // The ratio term passes (gap 6 = 3x the base 2) but the
+        // gap is under half the line height (6 < 10): kept.
+        let img = detach_canvas();
+        let line = line_with_words(vec![
+            word("Q", 10, 10, 10, 20),
+            word("ab", 26, 10, 14, 20),
+            word("cd", 42, 10, 14, 20),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 1000, 60, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "Q ab cd");
+    }
+
+    #[test]
+    fn edge_detach_keeps_an_overlapping_word() {
+        // Words that overlap have a negative gap: no spacing
+        // evidence exists, so nothing detaches. The "Q" is drawn
+        // hollow (void >= 0.25) and a comparison gap exists, so
+        // the verdict goes through the geometric branch — the
+        // negative gap itself is what keeps the word, not a
+        // missing void.
+        let img = image(200, 40, |x, y| {
+            let (cx, cy) = ((x as f64 - 16.5) / 5.5, (y as f64 - 16.5) / 5.5);
+            let r = (cx * cx + cy * cy).sqrt();
+            if (0.78..=1.02).contains(&r) {
+                [200, 200, 200]
+            } else {
+                [25, 25, 28]
+            }
+        });
+        let line = line_with_words(vec![
+            word("Q", 10, 10, 14, 14),
+            word("ab", 20, 10, 14, 14),
+            word("cd", 36, 10, 14, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 200, 40, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "Q ab cd");
+    }
+
+    #[test]
+    fn edge_detach_measures_the_gap_from_the_outer_word() {
+        // A word contained inside an earlier word's span ("in"
+        // inside "Longword") must not inflate the next word's
+        // gap: the trailing "Q" sits 5px from the outer word's
+        // right edge, not 85px from the contained word's.
+        let img = image(200, 40, |x, y| {
+            let (cx, cy) = ((x as f64 - 121.5) / 5.5, (y as f64 - 16.5) / 5.5);
+            let r = (cx * cx + cy * cy).sqrt();
+            if (0.78..=1.02).contains(&r) {
+                [200, 200, 200]
+            } else {
+                [25, 25, 28]
+            }
+        });
+        let line = line_with_words(vec![
+            word("Longword", 10, 10, 100, 14),
+            word("in", 20, 12, 10, 10),
+            word("Q", 115, 10, 14, 14),
+        ]);
+        let (lines, detached) = detach_edge_icon_words(&img, 200, 40, vec![line]);
+        assert!(detached.is_empty());
+        assert_eq!(lines[0].text, "Longword in Q");
+    }
+
     // ---------- ink vote hardening ----------
 
     #[test]
@@ -4772,6 +5638,25 @@ mod tests {
         );
         assert!(args.contains("&obstacles"), "limits from obstacles: {args}");
         assert!(main.contains("appearance::split_blocks_at_icon_gaps("));
+        // The edge detachment is part of the same wiring: it must
+        // run on the intake lines and its output must join the
+        // dropped set that bounds the cover growth.
+        let detach_at = main
+            .find("appearance::detach_edge_icon_words(")
+            .expect("main.rs must call appearance::detach_edge_icon_words");
+        let mut dend = (detach_at + 200).min(main.len());
+        while !main.is_char_boundary(dend) {
+            dend -= 1;
+        }
+        let dargs = &main[detach_at..dend];
+        assert!(
+            dargs.contains("lines"),
+            "detachment runs on the intake lines: {dargs}"
+        );
+        assert!(
+            main.contains("dropped_icon_words.extend(detached_icon_words)"),
+            "detached words must join the obstacle set"
+        );
     }
 
     #[test]

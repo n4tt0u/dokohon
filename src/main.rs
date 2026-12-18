@@ -1039,8 +1039,22 @@ fn capture_and_translate(rect: Rect) {
     // the text — which the repaint then erases — and poison the
     // line's text-color vote. Drop the words the pixel evidence
     // convicts before any geometry is derived from them.
-    let (lines, dropped_icon_words) =
+    let (lines, mut dropped_icon_words) =
         appearance::drop_icon_words(&retained.pixels, retained.width, retained.height, lines);
+    // Edge detachment: on large canvases OCR also merges nearby
+    // icons into a line's edge as a word ("(E)", "Q", "to") whose
+    // shape is a glyph's own, so the pixel tests above cannot
+    // convict it — but it sits at an icon's distance from the
+    // text, not a word's. Detach those by spacing evidence; the
+    // detached words join the dropped set, so their rectangles
+    // are registered as obstacles by the same log + wiring below.
+    let (lines, detached_icon_words) = appearance::detach_edge_icon_words(
+        &retained.pixels,
+        retained.width,
+        retained.height,
+        lines,
+    );
+    dropped_icon_words.extend(detached_icon_words);
     // Capture and OCR ran synchronously on this thread: a hotkey press
     // made during them is still queued and would be delivered as soon
     // as the message loop resumes — toggling off the translation that
