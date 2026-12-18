@@ -720,6 +720,15 @@ unsafe fn show_selection_overlay() {
     }
     let screen = virtual_screen();
     unsafe {
+        // Present the clean (dim-only) frame BEFORE making the window
+        // visible. The surface is reused across selections and still
+        // holds the previous drag's final frame (dim + rectangle);
+        // showing first would let DWM composite that stale frame
+        // until this present lands. UpdateLayeredWindow works on a
+        // hidden layered window, so presenting first is safe.
+        if ensure_selection_surface(screen.w, screen.h) {
+            present_selection_overlay();
+        }
         let _ = SetWindowPos(
             overlay,
             Some(&HWND_TOPMOST),
@@ -730,9 +739,6 @@ unsafe fn show_selection_overlay() {
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
         exclude_from_capture(overlay);
-        if ensure_selection_surface(screen.w, screen.h) {
-            present_selection_overlay();
-        }
         let _ = ShowWindow(overlay, SW_SHOW);
         let _ = SetForegroundWindow(overlay);
         let _ = SetFocus(Some(&overlay));
