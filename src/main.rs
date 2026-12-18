@@ -328,6 +328,11 @@ struct BlockState {
     text: String,
     done: bool,
     failed: bool,
+    /// Screen-coordinate rectangles inside this block's span whose
+    /// original pixels are icons, not text (a slashed bell between
+    /// two words, say): the background repaint would erase them, so
+    /// the paint step restores their original pixels over the fill.
+    preserve: Vec<Rect>,
 }
 
 /// The current session's captured pixels, retained so the fit rule
@@ -1053,6 +1058,14 @@ fn capture_and_translate(rect: Rect) {
             return show_message(format!("OCRに失敗しました: {e}"));
         }
     };
+    // Icon cleanup at intake: OCR has no icon concept, so toolbar
+    // logos and button glyphs come back as "words" ("A", "'t") that
+    // stretch their line's rectangle across the real icons beside
+    // the text — which the repaint then erases — and poison the
+    // line's text-color vote. Drop the words the pixel evidence
+    // convicts before any geometry is derived from them.
+    let (lines, dropped_icon_words) =
+        appearance::drop_icon_words(&captured.pixels, captured.width, captured.height, lines);
     // Capture and OCR ran synchronously on this thread: a hotkey press
     // made during them is still queued and would be delivered as soon
     // as the message loop resumes — toggling off the translation that
@@ -1098,7 +1111,7 @@ fn capture_and_translate(rect: Rect) {
         .filter(|(_, k)| **k)
         .map(|(i, _)| i)
         .collect();
-    let skipped_rects: Vec<Rect> = all_blocks
+    let mut skipped_rects: Vec<Rect> = all_blocks
         .iter()
         .zip(&keep)
         .filter(|(_, k)| !**k)
@@ -1114,6 +1127,22 @@ fn capture_and_translate(rect: Rect) {
             "skipped {} block(s) that are not translatable text",
             skipped_rects.len()
         ));
+    }
+    // Words the intake cleanup convicted as icons (a toolbar logo
+    // read as "A") are known icon territory: their rectangles join
+    // the skipped set so cover extension and fit growth stop at
+    // them like at any other obstacle.
+    if !dropped_icon_words.is_empty() {
+        log(&format!(
+            "dropped {} icon word(s) at OCR intake; keeping their pixels uncovered",
+            dropped_icon_words.len()
+        ));
+        skipped_rects.extend(dropped_icon_words.iter().map(|w| Rect {
+            x: rect.x + w.x,
+            y: rect.y + w.y,
+            w: w.w,
+            h: w.h,
+        }));
     }
     let blocks: Vec<appearance::Block> = kept_indices
         .iter()
@@ -1148,6 +1177,14 @@ fn capture_and_translate(rect: Rect) {
     let mut states: Vec<BlockState> = Vec::new();
     let mut sampled_colors: Vec<[u8; 3]> = Vec::new();
     let mut sampled_bgs: Vec<[u8; 3]> = Vec::new();
+    // Every OCR word rectangle in the capture: non-word ink is
+    // measured against these (an icon's pixels are the ones no
+    // word owns).
+    let all_words: Vec<ocr::OcrWord> = lines.iter().flat_map(|l| l.words.iter().cloned()).collect();
+    // Icon clusters found beside the kept blocks, in screen
+    // coordinates: original content the fit rule must not grow
+    // over, appended to `skipped_rects` once the states are built.
+    let mut icon_obstacles: Vec<Rect> = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         // The background cover: the block rect grown by cover_rect so
         // glyph tops that overshoot the OCR rectangles are repainted
@@ -1190,6 +1227,56 @@ fn capture_and_translate(rect: Rect) {
             })
             .map(|(_, o)| o.x)
             .min();
+        // Icons sharing this block's row band: ink no word owns.
+        // Clusters inside the span become preserved strips (the
+        // repaint restores their original pixels); clusters beside
+        // the block become obstacles that bound the sideways cover
+        // extension below and the fit rule's growth later — the
+        // same protection skipped blocks already had. The
+        // background is sampled from the unextended cover for this;
+        // the appearance vote below re-samples on the final cover.
+        let pre = appearance::analyze_cover(
+            &captured.pixels,
+            captured.width,
+            captured.height,
+            block,
+            &cover,
+        );
+        let (strips, obstacles) = appearance::non_word_ink_clusters(
+            &captured.pixels,
+            captured.width,
+            captured.height,
+            block,
+            &pre.bg,
+            &cover,
+            appearance::bg_average(&pre.bg),
+            &all_words,
+            &all_blocks,
+        );
+        let preserve: Vec<Rect> = strips
+            .iter()
+            .map(|s| Rect {
+                x: rect.x + s.x,
+                y: rect.y + s.y,
+                w: s.w,
+                h: s.h,
+            })
+            .collect();
+        icon_obstacles.extend(obstacles.iter().map(|o| Rect {
+            x: rect.x + o.x,
+            y: rect.y + o.y,
+            w: o.w,
+            h: o.h,
+        }));
+        let mut left_limit = left_limit;
+        let mut right_limit = right_limit;
+        for o in &obstacles {
+            if o.x + o.w <= block.x {
+                left_limit = Some(left_limit.map_or(o.x + o.w, |l| l.max(o.x + o.w)));
+            } else if o.x >= block.x + block.w {
+                right_limit = Some(right_limit.map_or(o.x, |r| r.min(o.x)));
+            }
+        }
         let cover = appearance::extend_cover_to_ink(
             &captured.pixels,
             captured.width,
@@ -1250,6 +1337,7 @@ fn capture_and_translate(rect: Rect) {
             text: String::new(),
             done: false,
             failed: false,
+            preserve,
         });
     }
 
@@ -1296,6 +1384,13 @@ fn capture_and_translate(rect: Rect) {
                 }
             }
         }
+    }
+    if !icon_obstacles.is_empty() {
+        log(&format!(
+            "found {} icon cluster(s) beside the text; keeping them uncovered",
+            icon_obstacles.len()
+        ));
+        skipped_rects.extend(icon_obstacles.iter().copied());
     }
     let first_hwnd = states.iter().find(|b| b.hwnd != 0).map(|b| b.hwnd);
     with(|s| {
@@ -2308,6 +2403,56 @@ unsafe fn blit_background(
     let _ = DeleteDC(memory_dc);
 }
 
+/// Repaint one preserved icon strip inside a block window from the
+/// retained capture's original pixels. `strip` and `cover` are
+/// screen coordinates; the strip is clipped to the window (the
+/// block's current cover) and to the capture before blitting 1:1.
+unsafe fn blit_preserved_strip(hdc: HDC, cap: &RetainedCapture, strip: Rect, cover: Rect) {
+    let x0 = strip.x.max(cover.x).max(cap.origin.x);
+    let y0 = strip.y.max(cover.y).max(cap.origin.y);
+    let x1 = (strip.x + strip.w)
+        .min(cover.x + cover.w)
+        .min(cap.origin.x + cap.width);
+    let y1 = (strip.y + strip.h)
+        .min(cover.y + cover.h)
+        .min(cap.origin.y + cap.height);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (sw, sh) = (x1 - x0, y1 - y0);
+    let (cx, cy) = (x0 - cap.origin.x, y0 - cap.origin.y);
+    let row_bytes = (sw * 4) as usize;
+    let mut buf = vec![0u8; row_bytes * sh as usize];
+    for row in 0..sh {
+        let src = (((cy + row) * cap.width + cx) * 4) as usize;
+        buf[row as usize * row_bytes..(row as usize + 1) * row_bytes]
+            .copy_from_slice(&cap.pixels[src..src + row_bytes]);
+    }
+    let Some(bitmap) = create_gradient_bitmap(&buf, sw, sh) else {
+        return;
+    };
+    let memory_dc = CreateCompatibleDC(hdc);
+    if !memory_dc.is_invalid() {
+        let previous = SelectObject(memory_dc, HBITMAP(bitmap as *mut c_void));
+        let _ = StretchBlt(
+            hdc,
+            x0 - cover.x,
+            y0 - cover.y,
+            sw,
+            sh,
+            memory_dc,
+            0,
+            0,
+            sw,
+            sh,
+            SRCCOPY,
+        );
+        SelectObject(memory_dc, previous);
+        let _ = DeleteDC(memory_dc);
+    }
+    let _ = DeleteObject(HBITMAP(bitmap as *mut c_void));
+}
+
 unsafe fn paint_block(hwnd: HWND) {
     let index = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
     let Some(block) = with(|s| s.blocks.get(index).cloned()).flatten() else {
@@ -2367,6 +2512,17 @@ unsafe fn paint_block(hwnd: HWND) {
         }
         SelectObject(hdc, previous);
         let _ = DeleteObject(font);
+    }
+    // Icon strips inside the span are restored LAST, over any
+    // translation glyphs that reach them: the icon must survive
+    // pixel-intact, and a glyph stroke hidden behind a small
+    // icon costs less than text painted across the icon's face.
+    if !block.preserve.is_empty() {
+        if let Some(cap) = with(|s| s.capture.clone()).flatten() {
+            for strip in &block.preserve {
+                unsafe { blit_preserved_strip(hdc, &cap, *strip, block.cover) };
+            }
+        }
     }
     let _ = EndPaint(hwnd, &ps);
 }

@@ -302,6 +302,307 @@ fn make_block(lines: &[&OcrLine]) -> Block {
     }
 }
 
+/// The mode color of the ring just outside a rectangle (the
+/// `band`-px frame around it, clipped to the image), with the mode
+/// bucket's share of the ring. None when the ring is empty.
+fn ring_mode_color(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    band: i32,
+) -> Option<([u8; 3], f64)> {
+    let (ox0, oy0) = ((x - band).max(0), (y - band).max(0));
+    let (ox1, oy1) = ((x + w + band).min(img_w), (y + h + band).min(img_h));
+    let mut samples: Vec<[u8; 3]> = Vec::new();
+    for yy in oy0..oy1 {
+        for xx in ox0..ox1 {
+            if xx >= x && xx < x + w && yy >= y && yy < y + h {
+                continue;
+            }
+            samples.push(px_rgb(pixels, img_w, xx, yy));
+        }
+    }
+    if samples.is_empty() {
+        return None;
+    }
+    let total = samples.len() as f64;
+    mode_color(&samples).map(|(color, count)| (color, count as f64 / total))
+}
+
+/// Hue sector (0..12, 30 degrees each) of a color when it is
+/// saturated enough for hue to be meaningful (saturation >= 0.25);
+/// None for near-gray colors, whose hue is noise.
+fn hue_sector(c: [u8; 3]) -> Option<usize> {
+    let (r, g, b) = (c[0] as f64, c[1] as f64, c[2] as f64);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    if mx <= 0.0 || (mx - mn) / mx < 0.25 {
+        return None;
+    }
+    let d = mx - mn;
+    let hue = if mx == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let hue = if hue < 0.0 { hue + 360.0 } else { hue };
+    Some(((hue / 30.0) as usize) % 12)
+}
+
+/// Minimal arc (in sectors, 1..=12) covering every significant hue
+/// sector — one holding >= 8% of the saturated ink. 0 when there is
+/// no significant sector. Real gradient glyphs (gold digits, sepia
+/// display letters) keep their hues inside a short contiguous arc
+/// (measured 2); a multi-hue logo spans most of the wheel
+/// (measured 7).
+fn hue_cover_arc(sector_counts: &[usize; 12], sat_ink: usize) -> i32 {
+    if sat_ink == 0 {
+        return 0;
+    }
+    let sig: Vec<usize> = (0..12)
+        .filter(|&i| sector_counts[i] * 25 >= sat_ink * 2)
+        .collect();
+    if sig.is_empty() {
+        return 0;
+    }
+    let mut best = 12usize;
+    for &start in &sig {
+        let span = sig
+            .iter()
+            .map(|&t| (t + 12 - start) % 12)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        best = best.min(span);
+    }
+    best as i32
+}
+
+/// (saturated ink count, hue cover arc) of the ink inside a rect,
+/// where ink = pixels at least INK_DISTANCE from the given
+/// background color.
+fn ink_hue_stats(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    rect: (i32, i32, i32, i32),
+    bg: [u8; 3],
+) -> (usize, i32) {
+    let (x0, y0, w, h) = rect;
+    if w <= 0 || h <= 0 || img_w <= 0 {
+        return (0, 0);
+    }
+    let mut sectors = [0usize; 12];
+    let mut sat_ink = 0usize;
+    for y in y0.max(0)..(y0 + h).min(img_h) {
+        for x in x0.max(0)..(x0 + w).min(img_w) {
+            let c = px_rgb(pixels, img_w, x, y);
+            if color_dist_sq(c, bg) >= INK_DISTANCE_SQ {
+                if let Some(sec) = hue_sector(c) {
+                    sectors[sec] += 1;
+                    sat_ink += 1;
+                }
+            }
+        }
+    }
+    (sat_ink, hue_cover_arc(&sectors, sat_ink))
+}
+
+/// Whether a word's text shape makes it worth a pixel-level icon
+/// check at all: the longest alphanumeric run is at most one
+/// character. Real words of two or more letters are never icon
+/// candidates, and neither is anything the pixel tests would have
+/// to guess about — the gate keeps the pixel tests away from real
+/// text almost everywhere.
+fn word_is_icon_suspect(text: &str) -> bool {
+    let mut best = 0usize;
+    let mut run = 0usize;
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best <= 1
+}
+
+/// Whether a suspect word's pixels say "icon", not "glyph". Two
+/// independent tests, both measured on a real IDE start screen
+/// whose toolbar icons OCR read as words:
+///
+/// - Multi-hue ink: a gradient logo read as "A" spreads its
+///   saturated ink over a 7-sector hue arc (red + cyan + blue
+///   families). Bucket fragmentation cannot separate it from
+///   real glyphs — a large gold digit and a sepia display letter
+///   fragment into MORE buckets than the logo — but their hues
+///   stay inside a 2-sector arc, so the arc can.
+/// - Foreign flat island: a button's arrow glyph read as "'t"
+///   sits inside the button's flat disc fill, so the ring just
+///   outside the word rectangle is one flat color (share >= 85%)
+///   that is visibly different from the line's background yet too
+///   close to it (contrast below MIN_CONTRAST) to be the line's
+///   own highlight — the disc is a foreign surface the line's
+///   background sampling never voted for. A real word on a real
+///   button keeps its letters (two or more, so not suspect), and
+///   a word on its own line's highlight sees ring == line
+///   background, so neither trips this.
+fn word_looks_like_icon(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    word: &crate::ocr::OcrWord,
+    line_bg: [u8; 3],
+) -> bool {
+    // T1: multi-hue ink (a gradient logo / app mark). Bucket
+    // fragmentation alone cannot judge this — large real glyphs
+    // with a one-hue gradient (a gold digit, a sepia display
+    // letter) fragment into MORE buckets than a small logo. The
+    // hue spread can: those glyphs keep every saturated pixel
+    // inside a 2-sector arc, while the measured logo's saturated
+    // ink spans a 7-sector arc (red + cyan + blue families).
+    let (sat_ink, arc) = ink_hue_stats(
+        pixels,
+        img_w,
+        img_h,
+        (word.x, word.y, word.w, word.h),
+        line_bg,
+    );
+    if sat_ink >= 30 && arc >= 6 {
+        return true;
+    }
+    if let Some((ring, share)) =
+        ring_mode_color(pixels, img_w, img_h, word.x, word.y, word.w, word.h, 3)
+    {
+        if share >= 0.85
+            && color_dist_sq(ring, line_bg) >= INK_DISTANCE_SQ
+            && contrast_ratio(ring, line_bg) < MIN_CONTRAST
+        {
+            // The surface must be a surface, not a chip: a real
+            // one-character token can sit on a small local
+            // highlight (an inline-code chip, a keytop) whose fill
+            // passes every test above, while a button disc extends
+            // well past the word in every direction. Probe the
+            // frame beyond the inner ring — if the same color does
+            // not dominate there too, the "surface" is chip-sized
+            // and the word keeps its text.
+            let outer = ring_mode_color(
+                pixels,
+                img_w,
+                img_h,
+                word.x - 3,
+                word.y - 3,
+                word.w + 6,
+                word.h + 6,
+                (word.h / 2).max(4),
+            );
+            if let Some((outer_color, outer_share)) = outer {
+                if outer_share >= 0.70 && color_dist_sq(outer_color, ring) < INK_DISTANCE_SQ {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Remove OCR "words" that are actually icons from every line,
+/// before grouping: a toolbar logo read as "A", a button's arrow
+/// read as "'t". Such a word is worse than a lost word — it drags
+/// its line's rectangle across everything between it and the real
+/// text (a microphone icon inside the span was painted over, a
+/// button disc at the edge was bitten into, and the disc's flat
+/// fill then poisoned the line's text-color vote), and the garbage
+/// token itself is sent to the translator.
+///
+/// Only words whose text shape is already implausible as a word
+/// (see `word_is_icon_suspect`) face the pixel tests, and the
+/// tests key on pixel evidence a real glyph cannot produce, so
+/// real one-letter words ("a", "I") and symbol tokens ("@", "$")
+/// survive: they are single-hue and sit on their own line's
+/// background. One shape deliberately survives too: a monochrome
+/// outline icon read as a letter (a folder read as "D") is
+/// pixel-indistinguishable from the letter itself; when it forms
+/// its own line the content filter already keeps it out of every
+/// translation request, and it stays visible untouched.
+///
+/// Lines without word-level data pass through unchanged. A line
+/// whose words are all removed disappears; a partially cleaned
+/// line's text and rectangle are rebuilt from the surviving words.
+///
+/// The dropped words come back with the lines: their rectangles
+/// are known icon territory, and the caller registers them as
+/// obstacles so no cover extension or fit growth repaints them.
+/// (The beside-the-block cluster scan cannot be trusted to catch
+/// them again on its own — a tall icon's decisive hue rows can
+/// fall outside the neighboring block's band, as the measured
+/// logo's red apex rows did.)
+pub fn drop_icon_words(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    lines: Vec<OcrLine>,
+) -> (Vec<OcrLine>, Vec<crate::ocr::OcrWord>) {
+    if img_w <= 0 || img_h <= 0 || pixels.len() != (img_w as usize) * (img_h as usize) * 4 {
+        return (lines, Vec::new());
+    }
+    let mut out: Vec<OcrLine> = Vec::new();
+    let mut dropped: Vec<crate::ocr::OcrWord> = Vec::new();
+    for line in lines {
+        if line.words.is_empty() {
+            out.push(line);
+            continue;
+        }
+        let Some((line_bg, _)) = ring_mode_color(
+            pixels, img_w, img_h, line.x, line.y, line.w, line.h, BAND_PX,
+        ) else {
+            out.push(line);
+            continue;
+        };
+        let mut kept: Vec<crate::ocr::OcrWord> = Vec::new();
+        for w in &line.words {
+            if word_is_icon_suspect(&w.text)
+                && word_looks_like_icon(pixels, img_w, img_h, w, line_bg)
+            {
+                dropped.push(w.clone());
+            } else {
+                kept.push(w.clone());
+            }
+        }
+        if kept.len() == line.words.len() {
+            out.push(line);
+            continue;
+        }
+        if kept.is_empty() {
+            continue;
+        }
+        let left = kept.iter().map(|w| w.x).min().unwrap_or(0);
+        let top = kept.iter().map(|w| w.y).min().unwrap_or(0);
+        let right = kept.iter().map(|w| w.x + w.w).max().unwrap_or(0);
+        let bottom = kept.iter().map(|w| w.y + w.h).max().unwrap_or(0);
+        out.push(OcrLine {
+            text: kept
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+            words: kept,
+        });
+    }
+    (out, dropped)
+}
+
 /// How a block's background is repainted under the translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BgFill {
@@ -586,16 +887,43 @@ fn analyze(pixels: &[u8], img_w: i32, img_h: i32, block: &Block, cover: &Block) 
     // anything in it — the previous block's descenders, a rule line —
     // must not enter the ink vote) ---
     let bg_at = |x: i32, y: i32| -> [u8; 3] { bg_color_at(&bg, cover, bg_rep, x, y) };
-    let mut candidates: Vec<[u8; 3]> = Vec::new();
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let cells = (bw as usize) * (bh as usize);
+    let mut mask = vec![false; cells];
+    let mut colors = vec![[0u8; 3]; cells];
+    let mut clear = vec![false; cells];
     for y in by0..by1 {
         for x in bx0..bx1 {
             let c = px_rgb(pixels, img_w, x, y);
             let b = bg_at(x, y);
-            let dr = c[0] as i32 - b[0] as i32;
-            let dg = c[1] as i32 - b[1] as i32;
-            let db = c[2] as i32 - b[2] as i32;
-            if dr * dr + dg * dg + db * db >= INK_DISTANCE_SQ {
-                candidates.push(c);
+            if color_dist_sq(c, b) >= INK_DISTANCE_SQ {
+                let idx = ((y - by0) * bw + (x - bx0)) as usize;
+                mask[idx] = true;
+                colors[idx] = c;
+                clear[idx] = contrast_ratio(c, b) >= MIN_CONTRAST;
+            }
+        }
+    }
+    // A foreign flat fill inside the block — a button disc a stray
+    // OCR word dragged the rectangle across — is "ink" by the
+    // distance rule and votes as one giant bucket, outvoting the
+    // real glyphs (flat fill = one bucket; anti-aliased text =
+    // many small ones). Exclude connected components that are far
+    // too big and far too solid to be glyph strokes: area over a
+    // line height squared with under a fifth of their pixels on
+    // the boundary. Glyph components stay safe on both tests —
+    // even a fat display glyph is well under the area bound, and
+    // stroke-shaped ink is mostly boundary (a stroke a fifth of a
+    // line height wide is ~40% boundary pixels; the measured disc
+    // slice sat at ~14%).
+    let excluded = flat_fill_mask(&mask, bw, bh, block.line_height.max(1));
+    let mut candidates: Vec<[u8; 3]> = Vec::new();
+    let mut candidates_clear: Vec<[u8; 3]> = Vec::new();
+    for idx in 0..cells {
+        if mask[idx] && !excluded[idx] {
+            candidates.push(colors[idx]);
+            if clear[idx] {
+                candidates_clear.push(colors[idx]);
             }
         }
     }
@@ -604,12 +932,105 @@ fn analyze(pixels: &[u8], img_w: i32, img_h: i32, block: &Block, cover: &Block) 
     } else {
         [255, 255, 255]
     };
-    let text_color = match mode_color(&candidates) {
-        Some((candidate, _)) if contrast_ratio(candidate, bg_rep) >= MIN_CONTRAST => candidate,
-        _ => readable_fallback,
+    // The vote, then — only when the winner itself fails the
+    // contrast floor — a re-vote over the pixels that clear the
+    // floor on their own. A winner below the floor is more likely
+    // a foreign surface that outvoted the glyphs (a button fill at
+    // 1.35:1 once flipped a whole line to pure white) than the
+    // line's own ink; the glyphs are still in the candidate set,
+    // just outnumbered. When the first winner passes, nothing
+    // changes at all, and when the re-vote finds nothing the
+    // fallback takes over exactly as before.
+    let passing = |cands: &[[u8; 3]]| {
+        mode_color(cands).and_then(|(candidate, _)| {
+            (contrast_ratio(candidate, bg_rep) >= MIN_CONTRAST).then_some(candidate)
+        })
     };
+    // The re-vote needs a real body of pixels behind it: when
+    // the "clear" set is just a handful of stray high-contrast
+    // pixels (an icon's bright edge, a frame line) it must not
+    // adopt the whole line just because the line's own glyphs
+    // all sit below the floor. A genuine rescue looks different:
+    // the clear set is the glyphs' own lit cores — a substantial
+    // fraction of all the ink — even when a color gradient
+    // spreads them thinly across buckets, so the gate is on the
+    // clear set's total size, not the winning bucket's count.
+    let rescue_floor = (candidates.len() / 10).max(24);
+    let text_color = passing(&candidates)
+        .or_else(|| {
+            if candidates_clear.len() >= rescue_floor {
+                passing(&candidates_clear)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(readable_fallback);
 
     Appearance { bg, text_color }
+}
+
+/// The flat-fill exclusion mask for `analyze`: pixels belonging to
+/// a connected ink component (4-connectivity) whose area exceeds
+/// `line_height` squared while under a fifth of its pixels touch
+/// the component boundary. See the call site for the rationale.
+fn flat_fill_mask(mask: &[bool], w: i32, h: i32, line_height: i32) -> Vec<bool> {
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let cells = (w as usize) * (h as usize);
+    let mut excluded = vec![false; cells];
+    if mask.len() != cells {
+        return excluded;
+    }
+    let area_bound = (line_height as i64) * (line_height as i64);
+    let mut label = vec![-1i32; cells];
+    for start in 0..cells {
+        if !mask[start] || label[start] >= 0 {
+            continue;
+        }
+        let id = start as i32;
+        let mut stack = vec![start];
+        label[start] = id;
+        let mut members: Vec<usize> = Vec::new();
+        while let Some(idx) = stack.pop() {
+            members.push(idx);
+            let (xx, yy) = ((idx % (w as usize)) as i32, (idx / (w as usize)) as i32);
+            for (nx, ny) in [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)] {
+                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    continue;
+                }
+                let nidx = (ny as usize) * (w as usize) + nx as usize;
+                if mask[nidx] && label[nidx] < 0 {
+                    label[nidx] = id;
+                    stack.push(nidx);
+                }
+            }
+        }
+        if (members.len() as i64) <= area_bound {
+            continue;
+        }
+        let boundary = members
+            .iter()
+            .filter(|&&idx| {
+                let (xx, yy) = ((idx % (w as usize)) as i32, (idx / (w as usize)) as i32);
+                [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)]
+                    .iter()
+                    .any(|&(nx, ny)| {
+                        nx < 0
+                            || ny < 0
+                            || nx >= w
+                            || ny >= h
+                            || label[(ny as usize) * (w as usize) + nx as usize] != id
+                    })
+            })
+            .count();
+        if boundary * 5 < members.len() {
+            for idx in members {
+                excluded[idx] = true;
+            }
+        }
+    }
+    excluded
 }
 
 /// The background color at one capture pixel under a fill computed
@@ -1469,6 +1890,314 @@ pub fn extend_cover_to_ink(
     .clamped_to_image(img_w, img_h)
 }
 
+/// How far beyond a block's sides the non-word ink scan looks, in
+/// line heights (plus a flat margin): an icon sharing the block's
+/// row band typically sits within a button's width of the text.
+const ICON_SCAN_REACH_LH: i32 = 4;
+const ICON_SCAN_REACH_FLAT: i32 = 32;
+
+/// One connected cluster of non-word ink found near a block, with
+/// the pixel statistics the icon tests judge it by.
+struct InkCluster {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ink: usize,
+    top_share: f64,
+    sat_ink: usize,
+    hue_arc: i32,
+    /// Ink pixels with at least one 4-neighbor outside the
+    /// component (non-ink or outside the scan region).
+    boundary: usize,
+}
+
+/// Find the ink near `block` that belongs to no OCR word — the
+/// icons sharing its row band — and sort it into the two kinds of
+/// protection the caller applies:
+///
+/// - **strips**: clusters fully inside the block's own x-span, in
+///   the gaps between its words (a slashed bell between "main" and
+///   "Full access"). The block's cover repaints its whole span, so
+///   without a strip the icon is erased by the background fill. The
+///   caller repaints the strip with the original pixels instead.
+/// - **obstacles**: clusters beside the block, inside its row band
+///   (a microphone past the last word, a branch icon before the
+///   first, a button disc, a multicolor logo). The caller bounds
+///   the cover extension and the fit rule's growth by them, the
+///   same way blocks the content filter skipped already bound
+///   growth: their pixels are original screen content.
+///
+/// A cluster only qualifies when it looks like an icon rather than
+/// text ink, by any of three tests:
+/// - multicolor (a gradient logo): its saturated ink spans a
+///   hue arc of >= 6 sectors — real glyph ink, even gradient
+///   gold, stays inside one hue family;
+/// - flat fill (a button disc): one bucket is at least 80% of its
+///   ink and the ink area exceeds a line height squared —
+///   glyph-shaped ink is strokes, never a solid slab that big;
+/// - unconnected and compact: no chain of sub-0.6-line-height
+///   gaps links the cluster to any word rectangle (see the flow
+///   computation in the body), its bbox is within 2.5 x 2 line
+///   heights, and it carries enough ink to be a drawn shape
+///   rather than noise specks. Text the OCR lost (the case
+///   `extend_cover_to_ink` exists for) chains glyph-by-glyph to
+///   the surviving words at word and letter spacing, so lost
+///   words never qualify and are never protected from the
+///   extension that hides them; UI icons sit in padded gaps no
+///   chain crosses.
+///
+/// Pixels inside any word rectangle (of any line) or inside any
+/// other block's rectangle never count as ink here: they are
+/// accounted for by their owners. Clusters straddling the block's
+/// span edge are ignored — a fringe glued to an icon is ambiguous,
+/// and both protections need a clean inside/outside answer.
+///
+/// `bg`/`bg_origin`/`bg_rep` are the block's background as sampled
+/// from its unextended cover; ink is judged against it with the
+/// same distance rule as `analyze`. Rectangles come back as
+/// rect-only blocks (empty text, the block's line height).
+pub fn non_word_ink_clusters(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    block: &Block,
+    bg: &BgFill,
+    bg_origin: &Block,
+    bg_rep: [u8; 3],
+    words: &[crate::ocr::OcrWord],
+    others: &[Block],
+) -> (Vec<Block>, Vec<Block>) {
+    let none = (Vec::new(), Vec::new());
+    if img_w <= 0
+        || img_h <= 0
+        || pixels.len() != (img_w as usize) * (img_h as usize) * 4
+        || block.w <= 0
+        || block.h <= 0
+    {
+        return none;
+    }
+    let lh = block.line_height.max(1);
+    let reach = lh * ICON_SCAN_REACH_LH + ICON_SCAN_REACH_FLAT;
+    let (sx0, sx1) = (
+        (block.x - reach).max(0),
+        (block.x + block.w + reach).min(img_w),
+    );
+    let (sy0, sy1) = (block.y.max(0), (block.y + block.h).min(img_h));
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return none;
+    }
+    let sw = (sx1 - sx0) as usize;
+    let sh = (sy1 - sy0) as usize;
+
+    // Words and other blocks that intersect the scan region: their
+    // pixels are owned, never icon ink.
+    let owned_words: Vec<&crate::ocr::OcrWord> = words
+        .iter()
+        .filter(|w| w.x < sx1 && sx0 < w.x + w.w && w.y < sy1 && sy0 < w.y + w.h)
+        .collect();
+    let owned_blocks: Vec<&Block> = others
+        .iter()
+        .filter(|b| {
+            !(b.x == block.x && b.y == block.y && b.w == block.w && b.h == block.h)
+                && b.x < sx1
+                && sx0 < b.x + b.w
+                && b.y < sy1
+                && sy0 < b.y + b.h
+        })
+        .collect();
+    let owned = |x: i32, y: i32| {
+        owned_words
+            .iter()
+            .any(|w| x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h)
+            || owned_blocks
+                .iter()
+                .any(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)
+    };
+
+    // Ink mask over the scan region.
+    let mut mask = vec![false; sw * sh];
+    for yy in 0..sh {
+        for xx in 0..sw {
+            let (x, y) = (sx0 + xx as i32, sy0 + yy as i32);
+            if owned(x, y) {
+                continue;
+            }
+            let c = px_rgb(pixels, img_w, x, y);
+            let b = bg_color_at(bg, bg_origin, bg_rep, x, y);
+            if color_dist_sq(c, b) >= INK_DISTANCE_SQ {
+                mask[yy * sw + xx] = true;
+            }
+        }
+    }
+
+    // Connected components (4-connectivity) with per-cluster stats.
+    use std::collections::HashMap;
+    let mut label = vec![-1i32; sw * sh];
+    let mut clusters: Vec<InkCluster> = Vec::new();
+    for start in 0..sw * sh {
+        if !mask[start] || label[start] >= 0 {
+            continue;
+        }
+        let id = clusters.len() as i32;
+        let mut stack = vec![start];
+        label[start] = id;
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut buckets: HashMap<u32, usize> = HashMap::new();
+        let mut sectors = [0usize; 12];
+        let mut sat_ink = 0usize;
+        let mut boundary = 0usize;
+        let mut ink = 0usize;
+        while let Some(idx) = stack.pop() {
+            let (xx, yy) = ((idx % sw) as i32, (idx / sw) as i32);
+            let (x, y) = (sx0 + xx, sy0 + yy);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            ink += 1;
+            let c = px_rgb(pixels, img_w, x, y);
+            let key = ((c[0] as u32 >> 3) << 10) | ((c[1] as u32 >> 3) << 5) | (c[2] as u32 >> 3);
+            *buckets.entry(key).or_default() += 1;
+            if let Some(sec) = hue_sector(c) {
+                sectors[sec] += 1;
+                sat_ink += 1;
+            }
+            let on_boundary = [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)]
+                .iter()
+                .any(|&(nx, ny)| {
+                    nx < 0
+                        || ny < 0
+                        || nx >= sw as i32
+                        || ny >= sh as i32
+                        || !mask[(ny as usize) * sw + nx as usize]
+                });
+            if on_boundary {
+                boundary += 1;
+            }
+            for (nx, ny) in [(xx - 1, yy), (xx + 1, yy), (xx, yy - 1), (xx, yy + 1)] {
+                if nx < 0 || ny < 0 || nx >= sw as i32 || ny >= sh as i32 {
+                    continue;
+                }
+                let nidx = (ny as usize) * sw + nx as usize;
+                if mask[nidx] && label[nidx] < 0 {
+                    label[nidx] = id;
+                    stack.push(nidx);
+                }
+            }
+        }
+        let top = *buckets.values().max().unwrap_or(&0) as f64;
+        let hue_arc = hue_cover_arc(&sectors, sat_ink);
+        clusters.push(InkCluster {
+            x: x0,
+            y: y0,
+            w: x1 - x0 + 1,
+            h: y1 - y0 + 1,
+            ink,
+            top_share: if ink > 0 { top / ink as f64 } else { 0.0 },
+            sat_ink,
+            hue_arc,
+            boundary,
+        });
+    }
+
+    // Flow connection: a cluster belongs to the text flow when a
+    // chain of sub-0.6-line-height horizontal gaps links it to a
+    // word rectangle (each step between row-overlapping rects —
+    // words or other clusters). Text the OCR lost entirely is
+    // exactly that: its first glyph sits at word spacing from the
+    // last surviving word and each next glyph at letter spacing,
+    // so the whole lost word chains to the text. An icon sits in
+    // a padded gap no chain crosses. Judging each cluster's own
+    // gap alone would misread a lost word's later glyphs (their
+    // distance to the nearest word grows with every letter) as
+    // separated icons and shield them from the cover extension
+    // that exists to hide them.
+    let x_gap = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| -> i32 {
+        // (x, y, w, h) boxes; i32::MAX when the rows do not overlap.
+        if a.1 >= b.1 + b.3 || b.1 >= a.1 + a.3 {
+            return i32::MAX;
+        }
+        if a.0 + a.2 <= b.0 {
+            b.0 - (a.0 + a.2)
+        } else if b.0 + b.2 <= a.0 {
+            a.0 - (b.0 + b.2)
+        } else {
+            0
+        }
+    };
+    let word_boxes: Vec<(i32, i32, i32, i32)> =
+        owned_words.iter().map(|w| (w.x, w.y, w.w, w.h)).collect();
+    let mut flow = vec![false; clusters.len()];
+    let mut queue: Vec<usize> = Vec::new();
+    for (i, c) in clusters.iter().enumerate() {
+        let cb = (c.x, c.y, c.w, c.h);
+        if word_boxes
+            .iter()
+            .any(|&wb| (x_gap(cb, wb) as i64) * 5 < (lh as i64) * 3)
+        {
+            flow[i] = true;
+            queue.push(i);
+        }
+    }
+    while let Some(i) = queue.pop() {
+        let ib = (clusters[i].x, clusters[i].y, clusters[i].w, clusters[i].h);
+        for (j, c) in clusters.iter().enumerate() {
+            if flow[j] {
+                continue;
+            }
+            let cb = (c.x, c.y, c.w, c.h);
+            if (x_gap(cb, ib) as i64) * 5 < (lh as i64) * 3 {
+                flow[j] = true;
+                queue.push(j);
+            }
+        }
+    }
+
+    let rect_of = |c: &InkCluster| Block {
+        x: c.x,
+        y: c.y,
+        w: c.w,
+        h: c.h,
+        text: String::new(),
+        line_height: block.line_height,
+    };
+    let (mut strips, mut obstacles) = (Vec::new(), Vec::new());
+    for (i, c) in clusters.iter().enumerate() {
+        let inside = c.x >= block.x && c.x + c.w <= block.x + block.w;
+        let outside = c.x + c.w <= block.x || c.x >= block.x + block.w;
+        if !inside && !outside {
+            continue;
+        }
+        // The pixel-identity tests qualify even a flow-connected
+        // cluster: a lost word is never multicolor and never a
+        // flat slab (a badge dot under its own digit word is the
+        // flat shape, and shielding it is correct).
+        let multicolor = c.sat_ink >= 30 && c.hue_arc >= 6;
+        // Same shape test as the color vote's flat-fill
+        // exclusion: a slab is mostly interior, while a blob of
+        // merged glyph strokes is mostly boundary — without the
+        // boundary condition a lost bold word could pass as a
+        // button fill and be shielded from its own translation.
+        let flat_fill = c.top_share >= 0.80 && c.ink > (lh * lh) as usize && c.boundary * 5 < c.ink;
+        // The substance floor keeps stray specks (a few isolated
+        // noise pixels carry no icon) out of the compact test.
+        let unconnected_compact = !flow[i] && c.ink >= 12 && c.w * 2 <= lh * 5 && c.h <= lh * 2;
+        let loose_size = c.w <= lh * 4 && c.h <= lh * 4;
+        let qualifies =
+            (multicolor && loose_size) || (flat_fill && loose_size) || unconnected_compact;
+        if !qualifies {
+            continue;
+        }
+        if inside {
+            strips.push(rect_of(c));
+        } else {
+            obstacles.push(rect_of(c));
+        }
+    }
+    (strips, obstacles)
+}
+
 impl Block {
     /// Intersect the rectangle with the image bounds (the size never
     /// grows; a block hanging off an edge keeps its inside part).
@@ -1493,6 +2222,17 @@ mod tests {
 
     fn line(text: &str, x: i32, y: i32, w: i32, h: i32) -> OcrLine {
         OcrLine {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            words: Vec::new(),
+        }
+    }
+
+    fn word(text: &str, x: i32, y: i32, w: i32, h: i32) -> crate::ocr::OcrWord {
+        crate::ocr::OcrWord {
             text: text.to_string(),
             x,
             y,
@@ -3139,5 +3879,512 @@ mod tests {
         // Last ink column 2, minus one margin column.
         assert_eq!(ext.x, 1);
         assert_eq!(ext.x + ext.w, cover.x + cover.w);
+    }
+
+    // ---------- icon words at OCR intake ----------
+
+    /// A line carrying the given words, its rectangle the union of
+    /// theirs (what `recognize_lines_en` would build).
+    fn line_with_words(words: Vec<crate::ocr::OcrWord>) -> OcrLine {
+        let left = words.iter().map(|w| w.x).min().unwrap_or(0);
+        let top = words.iter().map(|w| w.y).min().unwrap_or(0);
+        let right = words.iter().map(|w| w.x + w.w).max().unwrap_or(0);
+        let bottom = words.iter().map(|w| w.y + w.h).max().unwrap_or(0);
+        OcrLine {
+            text: words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+            words,
+        }
+    }
+
+    #[test]
+    fn multicolor_logo_word_is_dropped() {
+        // The "A" word's rectangle is filled with a many-hued
+        // gradient (a logo); the real word beside it is plain cream
+        // glyphs on the page background.
+        let img = image(200, 60, |x, y| {
+            if (10..42).contains(&x) && (10..40).contains(&y) {
+                [
+                    ((x * 8) % 256) as u8,
+                    ((y * 8) % 256) as u8,
+                    (((x + y) * 8) % 256) as u8,
+                ]
+            } else if (60..110).contains(&x) && (14..36).contains(&y) && (x + y) % 3 == 0 {
+                [235, 219, 178]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let line = line_with_words(vec![
+            word("A", 10, 10, 32, 30),
+            word("Test", 60, 14, 50, 22),
+        ]);
+        let (cleaned, dropped) = drop_icon_words(&img, 200, 60, vec![line]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "Test");
+        assert_eq!((cleaned[0].x, cleaned[0].w), (60, 50));
+        // The dropped word's rectangle is the contract the caller
+        // registers as an obstacle.
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].text, "A");
+        assert_eq!(
+            (dropped[0].x, dropped[0].y, dropped[0].w, dropped[0].h),
+            (10, 10, 32, 30)
+        );
+    }
+
+    #[test]
+    fn gold_gradient_digit_word_survives() {
+        // A game UI's gold digit: a one-hue vertical gradient. It
+        // fragments into far more color buckets than a small logo
+        // does, but every saturated pixel sits in the yellow-orange
+        // hue family (arc <= 2), so the hue test must keep it —
+        // dropping it would eat real content ("Cost: 4").
+        let img = image(200, 60, |x, y| {
+            if (10..42).contains(&x) && (10..40).contains(&y) {
+                let t = (y - 10) as f64 / 29.0;
+                [
+                    (150.0 + 95.0 * t) as u8,
+                    (95.0 + 110.0 * t) as u8,
+                    (25.0 + 65.0 * t) as u8,
+                ]
+            } else if (60..110).contains(&x) && (14..36).contains(&y) && (x + y) % 3 == 0 {
+                [235, 219, 178]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let line = line_with_words(vec![
+            word("4", 10, 10, 32, 30),
+            word("Test", 60, 14, 50, 22),
+        ]);
+        let (cleaned, dropped) = drop_icon_words(&img, 200, 60, vec![line]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "4 Test");
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn button_glyph_word_on_a_foreign_disc_is_dropped() {
+        // The "'t" word sits on a flat disc fill (77,73,66) that is
+        // barely different from the page (56,53,51) — contrast
+        // ~1.35 — while its glyph is the page's own cream.
+        let img = image(200, 70, |x, y| {
+            let in_disc = (100..164).contains(&x) && (5..59).contains(&y);
+            let glyph = (122..142).contains(&x) && (20..42).contains(&y) && (x + y) % 2 == 0;
+            let word_ink = (10..70).contains(&x) && (20..42).contains(&y) && (x + y) % 3 == 0;
+            if glyph || word_ink {
+                [235, 219, 178]
+            } else if in_disc {
+                [77, 73, 66]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let line = line_with_words(vec![
+            word("High", 10, 20, 60, 22),
+            word("'t", 122, 20, 20, 22),
+        ]);
+        let (cleaned, dropped) = drop_icon_words(&img, 200, 70, vec![line]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "High");
+        assert_eq!((cleaned[0].x, cleaned[0].w), (10, 60));
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].text, "'t");
+        assert_eq!(
+            (dropped[0].x, dropped[0].y, dropped[0].w, dropped[0].h),
+            (122, 20, 20, 22)
+        );
+    }
+
+    #[test]
+    fn one_char_word_on_a_small_chip_survives() {
+        // A real "a" on a small local highlight chip: the chip
+        // fill (66,62,58) is flat around the word, visibly off the
+        // page (40,40,40) yet low-contrast against it — every
+        // inner-ring test for a foreign surface passes. Only the
+        // surface's extent gives it away: the chip ends a few
+        // pixels out, where a button disc would still be going.
+        let img = image(240, 60, |x, y| {
+            let chip = (16..38).contains(&x) && (16..41).contains(&y);
+            let a_ink = (20..34).contains(&x) && (20..37).contains(&y) && (x + y) % 3 == 0;
+            let w_ink = (60..100).contains(&x) && (20..37).contains(&y) && (x + y) % 3 == 0;
+            if a_ink || w_ink {
+                [235, 219, 178]
+            } else if chip {
+                [66, 62, 58]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let line = line_with_words(vec![
+            word("a", 20, 20, 14, 17),
+            word("word", 60, 20, 40, 17),
+        ]);
+        let (cleaned, dropped) = drop_icon_words(&img, 240, 60, vec![line]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "a word");
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn sepia_gradient_letter_word_survives() {
+        // A sepia display letter: a one-hue (orange-brown)
+        // gradient, saturated throughout. The hue arc stays at
+        // one sector, so the word is text, not a logo.
+        let img = image(200, 80, |x, y| {
+            if (10..38).contains(&x) && (10..58).contains(&y) {
+                let t = (y - 10) as f64 / 47.0;
+                [
+                    (120.0 + 70.0 * t) as u8,
+                    (70.0 + 60.0 * t) as u8,
+                    (35.0 + 45.0 * t) as u8,
+                ]
+            } else if (60..110).contains(&x) && (14..36).contains(&y) && (x + y) % 3 == 0 {
+                [235, 219, 178]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let line = line_with_words(vec![
+            word("S", 10, 10, 28, 48),
+            word("Test", 60, 14, 50, 22),
+        ]);
+        let (cleaned, dropped) = drop_icon_words(&img, 200, 80, vec![line]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "S Test");
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn real_one_letter_words_and_symbols_survive() {
+        // "a", "I" and "@" are single-hue glyphs on their own
+        // background: nothing about their pixels says "icon".
+        let img = image(240, 60, |x, y| {
+            let a = (10..24).contains(&x) && (10..27).contains(&y) && (x + y) % 3 == 0;
+            let cap_i = (60..68).contains(&x) && (10..30).contains(&y) && (x + y) % 3 == 0;
+            let at = (110..134).contains(&x) && (10..36).contains(&y) && (x + y) % 3 == 0;
+            if a || cap_i || at {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let lines = vec![
+            line_with_words(vec![
+                word("a", 10, 10, 14, 17),
+                word("word", 40, 10, 40, 17),
+            ]),
+            line_with_words(vec![word("I", 60, 10, 8, 20)]),
+            line_with_words(vec![
+                word("@", 110, 10, 24, 26),
+                word("files", 150, 10, 40, 26),
+            ]),
+        ];
+        let (cleaned, _) = drop_icon_words(&img, 240, 60, lines.clone());
+        assert_eq!(cleaned, lines);
+    }
+
+    #[test]
+    fn icon_only_line_disappears_and_wordless_lines_pass_through() {
+        let img = image(120, 60, |x, y| {
+            if (10..42).contains(&x) && (10..40).contains(&y) {
+                [
+                    ((x * 8) % 256) as u8,
+                    ((y * 8) % 256) as u8,
+                    (((x + y) * 8) % 256) as u8,
+                ]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let icon_line = line_with_words(vec![word("A", 10, 10, 32, 30)]);
+        let plain = line("plain text", 10, 45, 80, 12);
+        let (cleaned, _) = drop_icon_words(&img, 120, 60, vec![icon_line, plain.clone()]);
+        assert_eq!(cleaned, vec![plain]);
+    }
+
+    // ---------- ink vote hardening ----------
+
+    #[test]
+    fn near_background_flat_fill_cannot_outvote_the_glyphs() {
+        // A button-disc slice (77,73,66), 1500 solid px, shares the
+        // block with ~700 px of cream glyph ink. Before the
+        // hardening the fill won the vote, failed the contrast
+        // floor, and the line fell back to pure white.
+        let img = image(200, 80, |x, y| {
+            let glyph = (10..80).contains(&x) && (20..50).contains(&y) && (x + y) % 3 == 0;
+            let disc = (120..170).contains(&x) && (20..50).contains(&y);
+            if glyph {
+                [235, 219, 178]
+            } else if disc {
+                [77, 73, 66]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let a = analyze_block(&img, 200, 80, &block_lh(10, 20, 160, 30, 30));
+        assert_eq!(a.text_color, [235, 219, 178]);
+    }
+
+    #[test]
+    fn bright_flat_fill_cannot_outvote_the_glyphs() {
+        // Same shape with a high-contrast fill: the contrast
+        // re-vote alone cannot save this (the fill passes the
+        // floor); only the flat-component exclusion can.
+        let img = image(200, 80, |x, y| {
+            let glyph = (10..80).contains(&x) && (20..50).contains(&y) && (x + y) % 3 == 0;
+            let disc = (120..170).contains(&x) && (20..50).contains(&y);
+            if glyph {
+                [235, 219, 178]
+            } else if disc {
+                [60, 120, 235]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let a = analyze_block(&img, 200, 80, &block_lh(10, 20, 160, 30, 30));
+        assert_eq!(a.text_color, [235, 219, 178]);
+    }
+
+    #[test]
+    fn stray_bright_pixels_cannot_hijack_the_revote() {
+        // The line's own glyphs sit below the contrast floor
+        // (gray 80 on 56,53,51 ~ 1.5:1), so the first vote fails;
+        // ten stray yellow pixels clear the floor on their own.
+        // Without a support floor the re-vote would adopt yellow
+        // for the whole line; with it, the readable fallback
+        // (white on this dark background) stands.
+        let img = image(200, 80, |x, y| {
+            let glyph = (10..110).contains(&x) && (20..50).contains(&y) && (x + y) % 3 == 0;
+            let stray = (150..152).contains(&x) && (20..25).contains(&y);
+            if stray {
+                [255, 255, 0]
+            } else if glyph {
+                [80, 80, 80]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let a = analyze_block(&img, 200, 80, &block_lh(10, 20, 160, 30, 30));
+        assert_eq!(a.text_color, [255, 255, 255]);
+    }
+
+    #[test]
+    fn bold_connected_glyphs_keep_their_color() {
+        // Thick-stroke glyphs (stroke ~ a fifth of the line
+        // height), one of them a connected E-like component of
+        // several hundred px: stroke ink is mostly boundary, so
+        // the flat-fill exclusion must not touch it and the color
+        // is adopted, not the fallback.
+        let img = image(200, 90, |x, y| {
+            let in_e = (20..60).contains(&x) && (20..70).contains(&y);
+            let e_shape = in_e && (x < 30 || y < 30 || (42..52).contains(&y) || y >= 60);
+            let bar = (80..90).contains(&x) && (20..70).contains(&y);
+            let bar2 = (110..120).contains(&x) && (20..70).contains(&y);
+            if e_shape || bar || bar2 {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        // Line height 30: the E component (~1100 px) exceeds the
+        // 30^2 area bound, so only its boundary share (~340 of
+        // ~1100 px, well over a fifth) keeps it in the vote.
+        let a = analyze_block(&img, 200, 90, &block_lh(20, 20, 100, 50, 30));
+        assert_eq!(a.text_color, [235, 219, 178]);
+    }
+
+    // ---------- non-word ink clusters ----------
+
+    fn cluster_probe(
+        img: &[u8],
+        w: i32,
+        h: i32,
+        block: &Block,
+        words: &[crate::ocr::OcrWord],
+        others: &[Block],
+    ) -> (Vec<Block>, Vec<Block>) {
+        let a = analyze_block(img, w, h, block);
+        non_word_ink_clusters(
+            img,
+            w,
+            h,
+            block,
+            &a.bg,
+            block,
+            bg_average(&a.bg),
+            words,
+            others,
+        )
+    }
+
+    #[test]
+    fn bell_between_words_becomes_a_preserved_strip() {
+        // A solid icon in the wide gap between two words, with
+        // >= 0.6 line heights of blank on both sides.
+        let img = image(300, 60, |x, y| {
+            if (105..121).contains(&x) && (22..38).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("main", 50, 20, 40, 20), word("Full", 140, 20, 36, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 300, 60, &block_lh(50, 20, 126, 20, 20), &words, &[]);
+        assert_eq!(obstacles, Vec::new());
+        assert_eq!(strips.len(), 1);
+        assert_eq!(
+            (strips[0].x, strips[0].y, strips[0].w, strips[0].h),
+            (105, 22, 16, 16)
+        );
+    }
+
+    #[test]
+    fn lost_word_at_word_spacing_is_not_preserved() {
+        // The same solid shape only 4 px from the word rectangle:
+        // at word spacing this is indistinguishable from a word
+        // the OCR lost, and lost words must be painted over, not
+        // preserved next to their translation.
+        let img = image(300, 60, |x, y| {
+            if (94..110).contains(&x) && (22..38).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("main", 50, 20, 40, 20), word("Full", 140, 20, 36, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 300, 60, &block_lh(50, 20, 126, 20, 20), &words, &[]);
+        assert!(strips.is_empty(), "strips: {strips:?}");
+        assert!(obstacles.is_empty(), "obstacles: {obstacles:?}");
+    }
+
+    #[test]
+    fn branch_icon_beside_the_block_becomes_an_obstacle() {
+        let img = image(300, 60, |x, y| {
+            if (110..128).contains(&x) && (21..39).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("main", 140, 20, 40, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 300, 60, &block_lh(140, 20, 100, 20, 20), &words, &[]);
+        assert!(strips.is_empty());
+        assert_eq!(obstacles.len(), 1);
+        assert_eq!(
+            (
+                obstacles[0].x,
+                obstacles[0].y,
+                obstacles[0].w,
+                obstacles[0].h
+            ),
+            (110, 21, 18, 18)
+        );
+    }
+
+    #[test]
+    fn button_disc_beside_the_block_becomes_an_obstacle() {
+        // A flat disc slice in the block's row band, past its
+        // right edge: solid ink far bigger than a glyph.
+        let img = image(320, 80, |x, y| {
+            if (190..240).contains(&x) && (15..55).contains(&y) {
+                [77, 73, 66]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let words = vec![word("High", 50, 20, 60, 30)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 320, 80, &block_lh(50, 20, 100, 30, 30), &words, &[]);
+        assert!(strips.is_empty());
+        assert_eq!(obstacles.len(), 1);
+        assert_eq!(
+            (
+                obstacles[0].x,
+                obstacles[0].y,
+                obstacles[0].w,
+                obstacles[0].h
+            ),
+            (190, 20, 50, 30)
+        );
+    }
+
+    #[test]
+    fn multicolor_cluster_beside_the_block_becomes_an_obstacle() {
+        // A gradient logo hugging the block (5 px away — far too
+        // close for the separation test): only its multicolor ink
+        // can qualify it, which is exactly why that test exists.
+        let img = image(320, 80, |x, y| {
+            if (75..95).contains(&x) && (20..50).contains(&y) {
+                [
+                    ((x * 8) % 256) as u8,
+                    ((y * 8) % 256) as u8,
+                    (((x + y) * 8) % 256) as u8,
+                ]
+            } else {
+                [56, 53, 51]
+            }
+        });
+        let words = vec![word("Test", 100, 20, 60, 30)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 320, 80, &block_lh(100, 20, 80, 30, 30), &words, &[]);
+        assert!(strips.is_empty());
+        assert_eq!(obstacles.len(), 1);
+        assert_eq!((obstacles[0].x, obstacles[0].w), (75, 20));
+    }
+
+    #[test]
+    fn lost_trailing_word_is_not_an_obstacle() {
+        // Ink a word-space past the block's edge — the shape the
+        // cover extension exists to chase. It must stay chaseable:
+        // no obstacle, so the extension can still cover it.
+        let img = image(300, 60, |x, y| {
+            if (156..186).contains(&x) && (22..38).contains(&y) && x % 4 < 2 {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("text", 50, 20, 100, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 300, 60, &block_lh(50, 20, 100, 20, 20), &words, &[]);
+        assert!(strips.is_empty());
+        assert!(obstacles.is_empty(), "obstacles: {obstacles:?}");
+    }
+
+    #[test]
+    fn ink_inside_another_block_is_not_registered() {
+        // A solid shape inside a neighbouring block's rectangle
+        // belongs to that block; it is not this block's obstacle.
+        let img = image(400, 60, |x, y| {
+            if (210..226).contains(&x) && (22..38).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("text", 50, 20, 100, 20)];
+        let other = block_lh(200, 20, 80, 20, 20);
+        let (strips, obstacles) = cluster_probe(
+            &img,
+            400,
+            60,
+            &block_lh(50, 20, 100, 20, 20),
+            &words,
+            &[other],
+        );
+        assert!(strips.is_empty());
+        assert!(obstacles.is_empty(), "obstacles: {obstacles:?}");
     }
 }

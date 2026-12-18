@@ -4,6 +4,16 @@ use windows::Graphics::Imaging::BitmapDecoder;
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
+/// One OCR word with its bounding rectangle in bitmap pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrWord {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 /// One OCR text line with its bounding rectangle in bitmap pixels.
 /// The rectangle is the union of the line's word rectangles (WinRT OCR
 /// only reports rectangles per word, never per line).
@@ -14,6 +24,13 @@ pub struct OcrLine {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// The line's words with their own rectangles, in reading order.
+    /// Icon-adjacent cleanup (`appearance::drop_icon_words`) needs
+    /// them: a line rectangle alone cannot show that one of its
+    /// "words" is a logo or a button glyph. Empty for lines built
+    /// synthetically (unit tests); consumers must treat that as
+    /// "no word-level evidence", never as "no words".
+    pub words: Vec<OcrWord>,
 }
 
 fn recognize(bmp_bytes: &[u8]) -> Result<OcrResult, String> {
@@ -67,8 +84,7 @@ pub fn recognize_lines_en(bmp_bytes: &[u8]) -> Result<Vec<OcrLine>, String> {
     for i in 0..lines.Size().map_err(|e| e.to_string())? {
         let line = lines.GetAt(i).map_err(|e| e.to_string())?;
         let words = line.Words().map_err(|e| e.to_string())?;
-        let mut texts: Vec<String> = Vec::new();
-        let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut items: Vec<OcrWord> = Vec::new();
         for j in 0..words.Size().map_err(|e| e.to_string())? {
             let word = words.GetAt(j).map_err(|e| e.to_string())?;
             let text = word.Text().map_err(|e| e.to_string())?.to_string();
@@ -78,21 +94,36 @@ pub fn recognize_lines_en(bmp_bytes: &[u8]) -> Result<Vec<OcrLine>, String> {
             // BoundingRect is a Foundation::Rect of f32; round the edges
             // to whole bitmap pixels.
             let rect = word.BoundingRect().map_err(|e| e.to_string())?;
-            texts.push(text);
-            left = left.min(rect.X.round() as i32);
-            top = top.min(rect.Y.round() as i32);
-            right = right.max((rect.X + rect.Width).round() as i32);
-            bottom = bottom.max((rect.Y + rect.Height).round() as i32);
+            let x = rect.X.round() as i32;
+            let y = rect.Y.round() as i32;
+            let right = (rect.X + rect.Width).round() as i32;
+            let bottom = (rect.Y + rect.Height).round() as i32;
+            items.push(OcrWord {
+                text,
+                x,
+                y,
+                w: right - x,
+                h: bottom - y,
+            });
         }
-        if texts.is_empty() {
+        if items.is_empty() {
             continue;
         }
+        let left = items.iter().map(|w| w.x).min().unwrap_or(0);
+        let top = items.iter().map(|w| w.y).min().unwrap_or(0);
+        let right = items.iter().map(|w| w.x + w.w).max().unwrap_or(0);
+        let bottom = items.iter().map(|w| w.y + w.h).max().unwrap_or(0);
         out.push(OcrLine {
-            text: texts.join(" "),
+            text: items
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
             x: left,
             y: top,
             w: right - left,
             h: bottom - top,
+            words: items,
         });
     }
     Ok(out)
