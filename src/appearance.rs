@@ -1707,6 +1707,60 @@ pub fn cover_rect(
     .clamped_to_image(img_w, img_h)
 }
 
+/// The sideways limits that bound [`extend_cover_to_ink`] for one
+/// block: on each side, the nearest edge among the row-band
+/// neighbours that may not be painted over —
+///
+/// - the other blocks (kept and content-filter-skipped alike; the
+///   block itself, at `self_index` in `others`, is excluded),
+/// - the words the OCR intake cleanup dropped as icons (a toolbar
+///   logo read as "A"): known icon territory whose pixels are
+///   original screen content, exactly like a skipped block,
+/// - the non-word ink clusters beside the block (icons that never
+///   became words at all).
+///
+/// This computation is shared by the production pipeline and the
+/// verification probe on purpose: the two once folded these sets
+/// by hand in two places, the probe's copy gained the dropped-word
+/// folding the production copy lacked, and a logo the probe proved
+/// protected was painted over on the real screen. One function,
+/// called from both, cannot drift that way again; the unit tests
+/// pin the folding itself.
+pub fn sideways_limits(
+    block: &Block,
+    others: &[Block],
+    self_index: usize,
+    dropped: &[crate::ocr::OcrWord],
+    obstacles: &[Block],
+) -> (Option<i32>, Option<i32>) {
+    let in_band = |y: i32, h: i32| y < block.y + block.h && block.y < y + h;
+    let mut left_limit: Option<i32> = None;
+    let mut right_limit: Option<i32> = None;
+    let mut fold = |x: i32, w: i32| {
+        if x + w <= block.x {
+            left_limit = Some(left_limit.map_or(x + w, |l| l.max(x + w)));
+        } else if x >= block.x + block.w {
+            right_limit = Some(right_limit.map_or(x, |r| r.min(x)));
+        }
+    };
+    for (j, o) in others.iter().enumerate() {
+        if j != self_index && in_band(o.y, o.h) {
+            fold(o.x, o.w);
+        }
+    }
+    for d in dropped {
+        if in_band(d.y, d.h) {
+            fold(d.x, d.w);
+        }
+    }
+    for o in obstacles {
+        if in_band(o.y, o.h) {
+            fold(o.x, o.w);
+        }
+    }
+    (left_limit, right_limit)
+}
+
 /// Per-channel vertical step at which a pixel counts as a glyph
 /// edge for the cover extension scan. A glyph steps from background
 /// to ink within a pixel or two (a step of ~200 per channel); a
@@ -1907,6 +1961,14 @@ struct InkCluster {
     top_share: f64,
     sat_ink: usize,
     hue_arc: i32,
+    /// Per-sector saturated-ink counts behind `sat_ink`/`hue_arc`.
+    sectors: [usize; 12],
+    /// Saturated ink and hue arc re-measured with the ink that
+    /// continues the cluster into the vertical scan margin (see
+    /// the extension pass in `non_word_ink_clusters`). Only the
+    /// multicolor test reads these.
+    sat_ink_full: usize,
+    hue_arc_full: i32,
     /// Ink pixels with at least one 4-neighbor outside the
     /// component (non-ink or outside the scan region).
     boundary: usize,
@@ -1932,7 +1994,10 @@ struct InkCluster {
 /// text ink, by any of three tests:
 /// - multicolor (a gradient logo): its saturated ink spans a
 ///   hue arc of >= 6 sectors — real glyph ink, even gradient
-///   gold, stays inside one hue family;
+///   gold, stays inside one hue family. The hue stats are the
+///   margin-extended ones (`sat_ink_full`/`hue_arc_full`): an
+///   icon taller than the line keeps part of its colors in the
+///   rows above and below the scan region;
 /// - flat fill (a button disc): one bucket is at least 80% of its
 ///   ink and the ink area exceeds a line height squared —
 ///   glyph-shaped ink is strokes, never a solid slab that big;
@@ -2097,8 +2162,100 @@ pub fn non_word_ink_clusters(
             top_share: if ink > 0 { top / ink as f64 } else { 0.0 },
             sat_ink,
             hue_arc,
+            sectors,
+            sat_ink_full: sat_ink,
+            hue_arc_full: hue_arc,
             boundary,
         });
+    }
+
+    // Hue evidence extension. A cluster's shape, flow and size
+    // keep the numbers above — but an icon sharing the row band is
+    // often a few pixels taller than the text line, and the rows
+    // the scan region clips off can carry one of its hue families:
+    // the measured app logo beside "4 Neon High" lost its red cap
+    // rows above the line, its remaining ink read as a two-sector
+    // arc, and the multicolor test never fired. So for the
+    // multicolor test alone, each cluster's hue stats are extended
+    // over the unowned ink that continues it a quarter line height
+    // above and below the scan region, flood-filled from the
+    // cluster's own edge rows and held within a couple of pixels
+    // of the cluster's x-range (the clipped part of an icon aligns
+    // in x with the part that was scanned). Extending the geometry
+    // instead (scanning a taller region) was measured to re-judge
+    // clusters that were already correct — a sidebar avatar
+    // merged with the margin ink of the row above, chained to the
+    // text flow, and lost the protection it had.
+    let vmargin = (lh / 4).max(2);
+    // What a margin pixel is for the flood: saturated ink (counts
+    // toward the hue stats), unsaturated ink (conducts the flood
+    // but counts nothing), or a stop (background / owned pixel).
+    enum MarginPx {
+        Hue(usize),
+        Ink,
+        Stop,
+    }
+    let margin_px = |x: i32, y: i32| -> MarginPx {
+        if x < 0 || x >= img_w || y < 0 || y >= img_h || owned(x, y) {
+            return MarginPx::Stop;
+        }
+        let c = px_rgb(pixels, img_w, x, y);
+        let b = bg_color_at(bg, bg_origin, bg_rep, x, y);
+        if color_dist_sq(c, b) < INK_DISTANCE_SQ {
+            return MarginPx::Stop;
+        }
+        match hue_sector(c) {
+            Some(sec) => MarginPx::Hue(sec),
+            None => MarginPx::Ink,
+        }
+    };
+    for (id, c) in clusters.iter_mut().enumerate() {
+        let mut extra = [0usize; 12];
+        let mut extra_sat = 0usize;
+        let (fx0, fx1) = ((c.x - 2).max(0), (c.x + c.w + 2).min(img_w));
+        for dir in [-1i32, 1i32] {
+            let (edge_y, y_lo, y_hi) = if dir < 0 {
+                (sy0, (sy0 - vmargin).max(0), sy0)
+            } else {
+                (sy1 - 1, sy1, (sy1 + vmargin).min(img_h))
+            };
+            if y_hi <= y_lo {
+                continue;
+            }
+            let mut seen: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+            let mut stack: Vec<(i32, i32)> = Vec::new();
+            for xx in 0..sw {
+                if label[((edge_y - sy0) as usize) * sw + xx] == id as i32 {
+                    let x = sx0 + xx as i32;
+                    if x >= fx0 && x < fx1 && seen.insert((x, edge_y + dir)) {
+                        stack.push((x, edge_y + dir));
+                    }
+                }
+            }
+            while let Some((x, y)) = stack.pop() {
+                match margin_px(x, y) {
+                    MarginPx::Hue(sec) => {
+                        extra[sec] += 1;
+                        extra_sat += 1;
+                    }
+                    MarginPx::Ink => {}
+                    MarginPx::Stop => continue,
+                }
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                    if nx >= fx0 && nx < fx1 && ny >= y_lo && ny < y_hi && seen.insert((nx, ny)) {
+                        stack.push((nx, ny));
+                    }
+                }
+            }
+        }
+        if extra_sat > 0 {
+            let mut full = c.sectors;
+            for (i, e) in extra.iter().enumerate() {
+                full[i] += e;
+            }
+            c.sat_ink_full = c.sat_ink + extra_sat;
+            c.hue_arc_full = hue_cover_arc(&full, c.sat_ink_full);
+        }
     }
 
     // Flow connection: a cluster belongs to the text flow when a
@@ -2173,7 +2330,7 @@ pub fn non_word_ink_clusters(
         // cluster: a lost word is never multicolor and never a
         // flat slab (a badge dot under its own digit word is the
         // flat shape, and shielding it is correct).
-        let multicolor = c.sat_ink >= 30 && c.hue_arc >= 6;
+        let multicolor = c.sat_ink_full >= 30 && c.hue_arc_full >= 6;
         // Same shape test as the color vote's flat-fill
         // exclusion: a slab is mostly interior, while a blob of
         // merged glyph strokes is mostly boundary — without the
@@ -2196,6 +2353,165 @@ pub fn non_word_ink_clusters(
         }
     }
     (strips, obstacles)
+}
+
+/// Split single-line blocks at the icon gaps inside them.
+///
+/// A preserved strip solves the painting problem (the icon's own
+/// pixels come back), but not the layout problem: the block's
+/// translation is one string typeset across the whole span, and
+/// where the source had a word gap wide enough for an icon, the
+/// translation — a different language with different word lengths —
+/// puts a glyph right where the icon sits, and the restored strip
+/// punches a hole in it. Measured on a real IDE footer: "main" and
+/// "Full access" grouped into one block, the slashed bell between
+/// them preserved as a strip, and the rendered 「フルアクセス」 lost
+/// its ア to the bell.
+///
+/// When a block is a single line and one of its strips sits in a
+/// clean word gap — no word rectangle straddles the strip, and
+/// words remain on both sides — the icon is really a separator
+/// between two items, so the block splits there: each side keeps
+/// its own span, is translated on its own, and the icon between
+/// them is never inside a cover at all (the per-block cluster scan
+/// then reports it as an obstacle bounding both sides instead).
+/// Strips that are not in a clean gap — overlapping a word, at the
+/// span's edge, in a multi-line block — keep the preserve-strip
+/// behaviour exactly as before.
+///
+/// Membership comes from the one OCR line whose rectangle equals
+/// the block's: a single-line block is that line, word for word.
+/// Anything else (no such line, several, no words) is left
+/// untouched rather than guessed at. Lost words never become
+/// strips (the flow test in `non_word_ink_clusters`), so a split
+/// point is always an icon gap, never the middle of a word the
+/// OCR merely failed to rectangle.
+pub fn split_blocks_at_icon_gaps(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    lines: &[OcrLine],
+    blocks: Vec<Block>,
+) -> Vec<Block> {
+    if img_w <= 0 || img_h <= 0 || pixels.len() != (img_w as usize) * (img_h as usize) * 4 {
+        return blocks;
+    }
+    let all_words: Vec<crate::ocr::OcrWord> =
+        lines.iter().flat_map(|l| l.words.iter().cloned()).collect();
+    let mut out: Vec<Block> = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        match split_block_at_icon_gaps(pixels, img_w, img_h, lines, &blocks, index, &all_words) {
+            Some(parts) => out.extend(parts),
+            None => out.push(block.clone()),
+        }
+    }
+    out
+}
+
+fn split_block_at_icon_gaps(
+    pixels: &[u8],
+    img_w: i32,
+    img_h: i32,
+    lines: &[OcrLine],
+    blocks: &[Block],
+    index: usize,
+    all_words: &[crate::ocr::OcrWord],
+) -> Option<Vec<Block>> {
+    let block = &blocks[index];
+    // Single-line blocks only: the block is exactly one OCR line
+    // (same rectangle) and one row tall. A taller block's strips
+    // belong to one of its lines, and a horizontal cut would slice
+    // the other lines' text.
+    if block.h * 2 > block.line_height * 3 {
+        return None;
+    }
+    let mut members = lines.iter().filter(|l| {
+        l.x == block.x && l.y == block.y && l.w == block.w && l.h == block.h && !l.words.is_empty()
+    });
+    let line = members.next()?;
+    if members.next().is_some() {
+        return None;
+    }
+    let mut words: Vec<&crate::ocr::OcrWord> = line.words.iter().collect();
+    words.sort_by_key(|w| w.x);
+
+    let prev_bottom = index.checked_sub(1).map(|p| blocks[p].y + blocks[p].h);
+    let next_top = blocks.get(index + 1).map(|n| n.y);
+    let cover = cover_rect(block, prev_bottom, next_top, img_w, img_h);
+    let pre = analyze_cover(pixels, img_w, img_h, block, &cover);
+    let (strips, _) = non_word_ink_clusters(
+        pixels,
+        img_w,
+        img_h,
+        block,
+        &pre.bg,
+        &cover,
+        bg_average(&pre.bg),
+        all_words,
+        blocks,
+    );
+    if strips.is_empty() {
+        return None;
+    }
+    // Merge strips that overlap in x into gap zones (a drawn icon
+    // can surface as two nested clusters).
+    let mut zones: Vec<(i32, i32)> = strips.iter().map(|s| (s.x, s.x + s.w)).collect();
+    zones.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::new();
+    for z in zones {
+        match merged.last_mut() {
+            Some(last) if z.0 < last.1 => last.1 = last.1.max(z.1),
+            _ => merged.push(z),
+        }
+    }
+    // A zone is a clean split point when no word straddles it.
+    let clean: Vec<(i32, i32)> = merged
+        .iter()
+        .filter(|&&(zx0, zx1)| !words.iter().any(|w| w.x < zx1 && zx0 < w.x + w.w))
+        .copied()
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    // Partition the words at the clean zones; every word falls on
+    // one side or the other because none straddles a zone.
+    let mut segments: Vec<Vec<&crate::ocr::OcrWord>> = vec![Vec::new()];
+    for w in &words {
+        while let Some(&(zx0, _)) = clean.get(segments.len() - 1) {
+            if w.x >= zx0 {
+                segments.push(Vec::new());
+            } else {
+                break;
+            }
+        }
+        segments.last_mut().unwrap().push(w);
+    }
+    let parts: Vec<Block> = segments
+        .iter()
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let left = seg.iter().map(|w| w.x).min().unwrap_or(block.x);
+            let top = seg.iter().map(|w| w.y).min().unwrap_or(block.y);
+            let right = seg.iter().map(|w| w.x + w.w).max().unwrap_or(block.x);
+            let bottom = seg.iter().map(|w| w.y + w.h).max().unwrap_or(block.y);
+            Block {
+                x: left,
+                y: top,
+                w: right - left,
+                h: bottom - top,
+                text: seg
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                line_height: block.line_height,
+            }
+        })
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(parts)
 }
 
 impl Block {
@@ -4386,5 +4702,329 @@ mod tests {
         );
         assert!(strips.is_empty());
         assert!(obstacles.is_empty(), "obstacles: {obstacles:?}");
+    }
+
+    #[test]
+    fn logo_taller_than_the_line_still_becomes_an_obstacle() {
+        // An app logo beside the text, rising above the line: its
+        // top rows carry one of its three hue families (a red cap
+        // over cyan over blue). Clipping the scan to the block's
+        // rows cut the cap off entirely, the remaining ink read as
+        // a two-sector arc, and the logo qualified as nothing —
+        // the measured failure of the app logo beside
+        // "4 Neon High". The scan margin keeps the whole mark in
+        // view; the flow guard is untouched (this cluster is also
+        // too far to chain, but multicolor never needed it).
+        let img = image(320, 80, |x, y| {
+            if (60..84).contains(&x) && (14..44).contains(&y) {
+                if y < 19 {
+                    [220, 60, 50]
+                } else if y < 30 {
+                    [40, 200, 210]
+                } else {
+                    [60, 90, 230]
+                }
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("High", 100, 20, 60, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 320, 80, &block_lh(100, 20, 100, 20, 20), &words, &[]);
+        assert!(strips.is_empty());
+        assert_eq!(obstacles.len(), 1);
+        // The obstacle keeps the in-rows geometry; only the hue
+        // evidence came from the rows above and below.
+        assert_eq!(
+            (
+                obstacles[0].x,
+                obstacles[0].y,
+                obstacles[0].w,
+                obstacles[0].h
+            ),
+            (60, 20, 24, 20)
+        );
+    }
+
+    #[test]
+    fn margin_icon_above_the_rows_is_not_a_strip() {
+        // A solid icon inside the block's x-span and inside the
+        // hue-extension margin, but sharing none of the block's
+        // rows: it belongs to the row above. Margin ink on its own
+        // creates nothing — it only extends the hue evidence of a
+        // cluster it touches — so this block neither preserves it
+        // nor takes it as an obstacle.
+        let img = image(300, 60, |x, y| {
+            if (105..121).contains(&x) && (8..18).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("main", 50, 20, 40, 20), word("Full", 140, 20, 36, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 300, 60, &block_lh(50, 20, 126, 20, 20), &words, &[]);
+        assert!(strips.is_empty(), "strips: {strips:?}");
+        assert!(obstacles.is_empty(), "obstacles: {obstacles:?}");
+    }
+
+    // ---------- sideways limits (the shared extension wiring) ----------
+
+    #[test]
+    fn dropped_icon_word_bounds_the_extension_like_a_skipped_block() {
+        // The shipped drift: the verification probe folded dropped
+        // icon words into the extension limits and production did
+        // not, so the logo the probe proved protected was painted
+        // over on the real screen. The folding lives in this one
+        // function now; pin the dropped-word part of it.
+        let block = block_lh(914, 482, 165, 28, 28);
+        let dropped = vec![word("A", 869, 479, 32, 30), word("'t", 1208, 483, 20, 22)];
+        let (left, right) = sideways_limits(&block, &[], 0, &dropped, &[]);
+        assert_eq!(left, Some(901));
+        assert_eq!(right, Some(1208));
+    }
+
+    #[test]
+    fn sideways_limits_take_the_nearest_neighbour_on_each_side() {
+        let block = block_lh(200, 100, 100, 20, 20);
+        let others = vec![
+            block_lh(50, 100, 100, 20, 20),
+            block_lh(120, 100, 60, 20, 20),
+            block_lh(400, 100, 50, 20, 20),
+            block_lh(350, 100, 40, 20, 20),
+            block_lh(120, 200, 60, 20, 20),
+            block.clone(),
+        ];
+        let (left, right) = sideways_limits(&block, &others, 5, &[], &[]);
+        assert_eq!(left, Some(180));
+        assert_eq!(right, Some(350));
+        // An obstacle nearer than any block beats the block bound.
+        let obstacles = vec![block_lh(310, 100, 20, 20, 20)];
+        let (_, right) = sideways_limits(&block, &others, 5, &[], &obstacles);
+        assert_eq!(right, Some(310));
+        // A dropped word outside the row band bounds nothing.
+        let dropped = vec![word("A", 320, 300, 20, 20)];
+        let (_, right) = sideways_limits(&block, &others, 5, &dropped, &[]);
+        assert_eq!(right, Some(350));
+    }
+
+    #[test]
+    fn production_wiring_uses_the_shared_stages() {
+        // Drift guard for the two wirings that once diverged
+        // between the verification probe and production: if
+        // main.rs ever stops delegating them to the shared
+        // functions — or delegates with the wrong inputs, e.g.
+        // an empty dropped set instead of the real one — this
+        // test fails before the behaviour can silently split
+        // again. (A plain name check would not catch the wrong
+        // inputs; the call's argument list is part of the wiring.)
+        let main = include_str!("main.rs");
+        let call = main
+            .find("appearance::sideways_limits(")
+            .expect("main.rs must call appearance::sideways_limits");
+        let mut end = (call + 300).min(main.len());
+        while !main.is_char_boundary(end) {
+            end -= 1;
+        }
+        let args = &main[call..end];
+        assert!(
+            args.contains("&all_blocks"),
+            "limits from all_blocks: {args}"
+        );
+        assert!(
+            args.contains("&dropped_icon_words"),
+            "limits must fold the dropped icon words: {args}"
+        );
+        assert!(args.contains("&obstacles"), "limits from obstacles: {args}");
+        assert!(main.contains("appearance::split_blocks_at_icon_gaps("));
+    }
+
+    #[test]
+    fn edge_logo_hue_extension_stays_in_bounds() {
+        // A multicolor mark flush with the image's left edge,
+        // taller than the line, most of its red cap above the
+        // scan rows (in-scan the cap is 5% of the saturated ink,
+        // below the 8% significance floor, so only the margin
+        // extension can qualify the mark). The flood reaches
+        // y = 0 at x = 0: an unclamped flood window read x = -1
+        // there and panicked on the negative pixel index.
+        let img = image(320, 60, |x, y| {
+            if x < 24 && y < 30 {
+                if y < 4 {
+                    [220, 60, 50]
+                } else if y < 17 {
+                    [40, 200, 210]
+                } else {
+                    [60, 90, 230]
+                }
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("High", 40, 3, 60, 20)];
+        let (strips, obstacles) =
+            cluster_probe(&img, 320, 60, &block_lh(40, 3, 100, 20, 20), &words, &[]);
+        assert!(strips.is_empty());
+        assert_eq!(obstacles.len(), 1);
+        assert_eq!(
+            (
+                obstacles[0].x,
+                obstacles[0].y,
+                obstacles[0].w,
+                obstacles[0].h
+            ),
+            (0, 3, 24, 20)
+        );
+    }
+
+    // ---------- icon-gap block split ----------
+
+    fn line_of(text: &str, words: Vec<crate::ocr::OcrWord>) -> OcrLine {
+        let left = words.iter().map(|w| w.x).min().unwrap_or(0);
+        let top = words.iter().map(|w| w.y).min().unwrap_or(0);
+        let right = words.iter().map(|w| w.x + w.w).max().unwrap_or(0);
+        let bottom = words.iter().map(|w| w.y + w.h).max().unwrap_or(0);
+        OcrLine {
+            text: text.to_string(),
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+            words,
+        }
+    }
+
+    #[test]
+    fn block_splits_at_a_bell_in_a_clean_word_gap() {
+        // "main [bell] Full access": the bell is a strip in a
+        // clean gap, so the block becomes the two items it
+        // actually is, and the bell is inside neither cover.
+        let img = image(300, 60, |x, y| {
+            if (105..121).contains(&x) && (22..38).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![
+            word("main", 50, 20, 40, 20),
+            word("Full", 140, 20, 36, 20),
+            word("access", 182, 20, 50, 20),
+        ];
+        let line = line_of("main Full access", words);
+        let block = Block {
+            x: 50,
+            y: 20,
+            w: 182,
+            h: 20,
+            text: "main Full access".to_string(),
+            line_height: 20,
+        };
+        let out = split_blocks_at_icon_gaps(&img, 300, 60, &[line], vec![block]);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].x, out[0].w, out[0].text.as_str()), (50, 40, "main"));
+        assert_eq!(
+            (out[1].x, out[1].w, out[1].text.as_str()),
+            (140, 92, "Full access")
+        );
+    }
+
+    #[test]
+    fn block_does_not_split_when_a_word_straddles_the_strip() {
+        // A tall multicolor icon (a strip despite the word on it)
+        // with a small word sitting inside its span: the strip's
+        // zone crosses the word's rectangle, so the gap is not
+        // clean and the block keeps the preserve-strip behaviour.
+        let img = image(300, 60, |x, y| {
+            if (100..130).contains(&x) && (18..42).contains(&y) {
+                if y < 26 {
+                    [220, 60, 50]
+                } else if y < 34 {
+                    [40, 200, 210]
+                } else {
+                    [60, 90, 230]
+                }
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![
+            word("main", 40, 20, 40, 20),
+            word("x", 108, 24, 20, 10),
+            word("Full", 150, 20, 36, 20),
+        ];
+        let line = line_of("main x Full", words);
+        let block = Block {
+            x: 40,
+            y: 20,
+            w: 146,
+            h: 20,
+            text: "main x Full".to_string(),
+            line_height: 20,
+        };
+        let out = split_blocks_at_icon_gaps(&img, 300, 60, &[line], vec![block.clone()]);
+        assert_eq!(out, vec![block]);
+    }
+
+    #[test]
+    fn multi_line_block_never_splits_at_a_strip() {
+        // The bell geometry of the split test, but the block is a
+        // two-line paragraph: a horizontal cut would slice the
+        // second line, so the block passes through whole.
+        let img = image(300, 100, |x, y| {
+            if (105..121).contains(&x) && (22..38).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words1 = vec![
+            word("main", 50, 20, 40, 20),
+            word("Full", 140, 20, 36, 20),
+            word("access", 182, 20, 50, 20),
+        ];
+        let line1 = line_of("main Full access", words1);
+        let words2 = vec![
+            word("second", 50, 48, 60, 20),
+            word("line", 116, 48, 40, 20),
+        ];
+        let line2 = line_of("second line", words2);
+        let block = Block {
+            x: 50,
+            y: 20,
+            w: 182,
+            h: 48,
+            text: "main Full access second line".to_string(),
+            line_height: 20,
+        };
+        let out = split_blocks_at_icon_gaps(&img, 300, 100, &[line1, line2], vec![block.clone()]);
+        assert_eq!(out, vec![block]);
+    }
+
+    #[test]
+    fn strip_with_words_on_one_side_only_does_not_split() {
+        // An icon inside the span but past the last word (the
+        // line rectangle is wider than its words): no second item
+        // exists, so nothing splits and the strip stays a strip.
+        let img = image(300, 60, |x, y| {
+            if (190..206).contains(&x) && (22..38).contains(&y) {
+                [235, 219, 178]
+            } else {
+                [40, 40, 40]
+            }
+        });
+        let words = vec![word("main", 50, 20, 40, 20), word("Full", 140, 20, 36, 20)];
+        let mut line = line_of("main Full", words);
+        line.w = 200;
+        let block = Block {
+            x: 50,
+            y: 20,
+            w: 200,
+            h: 20,
+            text: "main Full".to_string(),
+            line_height: 20,
+        };
+        let out = split_blocks_at_icon_gaps(&img, 300, 60, &[line], vec![block.clone()]);
+        assert_eq!(out, vec![block]);
     }
 }

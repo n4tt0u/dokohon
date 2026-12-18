@@ -1091,6 +1091,20 @@ fn capture_and_translate(rect: Rect) {
         &lines,
         blocks,
     );
+    // Icon-gap split: a single-line block whose span contains an
+    // icon in a clean word gap ("main [bell] Full access") is two
+    // items sharing a row, not one string — split it there so each
+    // side is translated within its own span and the icon is never
+    // inside a cover (nor punched through the translation that
+    // reflows across its position). Blocks without such a gap pass
+    // through unchanged.
+    let blocks = appearance::split_blocks_at_icon_gaps(
+        &captured.pixels,
+        captured.width,
+        captured.height,
+        &lines,
+        blocks,
+    );
     // Content filter: not every OCR block is text worth translating.
     // Digit/symbol-only chunks (resource counters, "58/100"),
     // roman-numeral tier labels and blocks that already contain
@@ -1203,30 +1217,6 @@ fn capture_and_translate(rect: Rect) {
             captured.width,
             captured.height,
         );
-        // Sideways: glyphs the OCR word rectangles lost entirely
-        // (measured on synthetic diacritics: whole trailing words
-        // without rectangles) can stick out past the block's sides.
-        // Follow the actual ink, capped by the nearest block that
-        // overlaps this block's rows on each side.
-        let left_limit = all_blocks
-            .iter()
-            .enumerate()
-            .filter(|(j, o)| {
-                *j != orig && o.y < block.y + block.h && block.y < o.y + o.h && o.x + o.w <= block.x
-            })
-            .map(|(_, o)| o.x + o.w)
-            .max();
-        let right_limit = all_blocks
-            .iter()
-            .enumerate()
-            .filter(|(j, o)| {
-                *j != orig
-                    && o.y < block.y + block.h
-                    && block.y < o.y + o.h
-                    && o.x >= block.x + block.w
-            })
-            .map(|(_, o)| o.x)
-            .min();
         // Icons sharing this block's row band: ink no word owns.
         // Clusters inside the span become preserved strips (the
         // repaint restores their original pixels); clusters beside
@@ -1268,15 +1258,16 @@ fn capture_and_translate(rect: Rect) {
             w: o.w,
             h: o.h,
         }));
-        let mut left_limit = left_limit;
-        let mut right_limit = right_limit;
-        for o in &obstacles {
-            if o.x + o.w <= block.x {
-                left_limit = Some(left_limit.map_or(o.x + o.w, |l| l.max(o.x + o.w)));
-            } else if o.x >= block.x + block.w {
-                right_limit = Some(right_limit.map_or(o.x, |r| r.min(o.x)));
-            }
-        }
+        // Sideways: glyphs the OCR word rectangles lost entirely
+        // (measured on synthetic diacritics: whole trailing words
+        // without rectangles) can stick out past the block's sides.
+        // Follow the actual ink, capped by the nearest row-band
+        // neighbour the extension may not paint over — other
+        // blocks, dropped icon words and icon clusters alike, all
+        // folded by the one shared computation the verification
+        // probe also calls (see `sideways_limits`).
+        let (left_limit, right_limit) =
+            appearance::sideways_limits(block, &all_blocks, orig, &dropped_icon_words, &obstacles);
         let cover = appearance::extend_cover_to_ink(
             &captured.pixels,
             captured.width,
